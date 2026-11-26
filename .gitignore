@@ -1,0 +1,23 @@
+# generated input tables, not shipped: the generate_* scripts write them
+inputs/
+
+# runtime output
+out/
+results/
+results_*/
+figures/
+*.tsv
+
+# written next to the scripts during a run
+disasm_log.txt
+
+# build artifacts
+dr_client/build/
+__pycache__/
+*.pyc
+
+tools/
+changes/
+
+# editor
+.idea/

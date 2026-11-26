@@ -1,0 +1,23 @@
+# Build context hygiene: the source tree is ~33 GB, almost all of it derived.
+*
+!Dockerfile
+!requirements.txt
+!patterns.json
+!code/
+!code/**
+!dr_client/
+!dr_client/*
+!inputs/
+!inputs/**
+
+# never ship these even if they appear inside a kept directory
+**/__pycache__
+**/*.pyc
+**/venv
+**/build/binaries
+**/results
+**/results_*
+**/*.log
+**/*.txt
+!inputs/**
+!inputs/**/*.txt

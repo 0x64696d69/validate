@@ -1,0 +1,4 @@
+capstone==5.0.9
+matplotlib==3.11.1
+numpy==2.5.1
+r2pipe==1.9.8

@@ -1,0 +1,14 @@
+# normalise every text file to LF, both in the repository and in the working
+# tree on any platform. attributes take precedence over core.autocrlf, so this
+# holds regardless of what git is configured to do on a given machine.
+* text=auto eol=lf
+
+# the two that break loudly if a \r sneaks in: a shell shebang stops being
+# "#!/bin/bash" and python source picks up stray carriage returns
+*.sh  text eol=lf
+*.py  text eol=lf
+
+# byte-exact, never converted
+*.png  binary
+*.jpg  binary
+*.pdf  binary
