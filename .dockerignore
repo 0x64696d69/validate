@@ -21,3 +21,6 @@
 **/*.txt
 !inputs/**
 !inputs/**/*.txt
+# re-include after **/*.txt above, which would otherwise drop them
+!requirements.txt
+!dr_client/CMakeLists.txt

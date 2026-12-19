@@ -25,6 +25,8 @@ SHELL ["/bin/bash", "-c"]
 # disassembly - a version change can alter verdicts, not just formatting.
 ARG R2_COMMIT=81069a48beddefd295f992d960610dfdf16951fb
 ARG DR_VERSION=11.3.0
+# the GitHub tag carries a -1 suffix for 11.3.0; the tarball name does not
+ARG DR_TAG=release_11.3.0-1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash coreutils bc \
@@ -50,14 +52,17 @@ RUN git init -q /opt/radare2 \
     && git remote add origin https://github.com/radareorg/radare2.git \
     && git fetch -q --depth 1 origin ${R2_COMMIT} \
     && git checkout -q FETCH_HEAD \
-    && ./sys/install.sh --prefix=/usr/local \
+    # --install copies files; the default symlinks into /opt/radare2, which is deleted below
+    && ./sys/install.sh --install --prefix=/usr/local \
+    && ldconfig \
+    && r2 -v \
     && cd / && rm -rf /opt/radare2
 
 # --- DynamoRIO, pinned release ---------------------------------------------
 # If this URL 404s, check the release assets page: the tarball name varies
 # between releases (DynamoRIO-Linux-<ver>.tar.gz).
 RUN curl -fL -o /tmp/dr.tar.gz \
-        "https://github.com/DynamoRIO/dynamorio/releases/download/release_${DR_VERSION}/DynamoRIO-Linux-${DR_VERSION}.tar.gz" \
+        "https://github.com/DynamoRIO/dynamorio/releases/download/${DR_TAG}/DynamoRIO-Linux-${DR_VERSION}.tar.gz" \
     && mkdir -p /opt/dynamorio \
     && tar -xzf /tmp/dr.tar.gz -C /opt/dynamorio --strip-components=1 \
     && rm /tmp/dr.tar.gz \
@@ -99,7 +104,9 @@ ENV BIN_BASE_DIR=/binaries \
     MPLBACKEND=Agg \
     PYTHONUNBUFFERED=1
 
+# ubuntu:24.04 ships a default "ubuntu" user on uid 1000; drop it so the uid is free
 RUN mkdir -p /out/binaries /out/logs \
+    && (userdel -r ubuntu 2>/dev/null || true) \
     && useradd -m -u 1000 -s /bin/bash validator \
     && chown -R validator:validator /app /out
 
