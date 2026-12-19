@@ -18,6 +18,7 @@
 #   --out-dir DIR       where patched binaries go
 #   --patches a,b,c     only these variants
 #   --bound-delta N     passed through to patcher.py
+#   --seed N            passed through to patcher.py (corrupt method choice)
 #   --no-dr             skip dynamorio, static analysis only
 
 set -o pipefail
@@ -64,6 +65,7 @@ FILTER_BINARY=""
 NO_DR=0
 FILTER_PATCHES=""
 BOUND_DELTA=""
+SEED_ARGS=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --out-dir)     OUT_DIR="$2";     shift 2 ;;
@@ -72,6 +74,7 @@ while [[ $# -gt 0 ]]; do
         --no-dr)       NO_DR=1;          shift 1 ;;
         --patches)     FILTER_PATCHES="$2"; shift 2 ;;
         --bound-delta) BOUND_DELTA="$2"; shift 2 ;;
+        --seed)        SEED_ARGS="--seed $2"; shift 2 ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
 done
@@ -273,6 +276,7 @@ except: print('0x0')
         "${DR_LOG_ARGS[@]}" \
         $PANIC_ARGS \
         $BOUND_DELTA_ARGS \
+        $SEED_ARGS \
         --out-dir "$BIN_OUT_DIR")
 
     echo "$PATCHER_OUT" | grep -E "^\[OK|^\[FAIL|^\[WARN|INFO"

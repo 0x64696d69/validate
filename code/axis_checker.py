@@ -315,6 +315,10 @@ def r2_disasm(r2, va: int, n_insns: int) -> list[dict]:
             'operands': ops,
             'length':   i.get('size', 1),
             'jump':     i.get('jump'),
+            # r2's resolved memory operand address, e.g. the GOT slot of
+            # `mov rax, qword [rip + X]`. needed because r2 sometimes prints a
+            # reloc name in place of the address in the disasm text.
+            'ptr':      i.get('ptr'),
         })
     return result
 
@@ -485,9 +489,6 @@ def axis_panic_target(r2, insns_fwd: list[dict],
                                   f"jump -> {hex(t)} -> call panic @ {hex(panic_va)}")
 
     if got_resolutions and panic_va is not None:
-        has_indirect_call = False
-        indirect_call_slot = None
-        indirect_call_target = None
         for t in all_targets:
             is_fallthrough = (t == fall_through_va)
             print(f"[DBG] PANIC_TARGET: GOT fallback - target={hex(t)}")
@@ -498,67 +499,28 @@ def axis_panic_target(r2, insns_fwd: list[dict],
             deeper = r2_disasm(r2, t, 16)
             print(f"[DBG] PANIC_TARGET: GOT scan of target {hex(t)}: "
                   f"{[(hex(i['va']), i['mnem'], i['operands'][:30]) for i in deeper]}")
-            for insn in deeper:
+            for idx, insn in enumerate(deeper):
                 # Only sentinel-gate fall-through mid-scan
                 if is_fallthrough and access_va is not None and insn['va'] >= access_va:
                     print(f"[DBG] PANIC_TARGET: GOT scan stopped at {hex(insn['va'])} >= access_va")
                     break
-                if insn['mnem'] == 'call' and (
-                    '[' in insn['operands'] or
-                    re.match(r'^[a-z0-9]+$', insn['operands'].strip())
-                ):
-                    m_slot = re.search(r'\[rip\s*\+\s*(0x[0-9a-f]+)\]',
-                                       insn['operands'].lower())
-                    # r2 often resolves the rip-relative reference itself and
-                    # prints an absolute slot, e.g. 'call qword [0xce800]' - same
-                    # kind of got call, just pre-resolved.
-                    m_abs = re.search(r'\[(0x[0-9a-f]+)\]', insn['operands'].lower())
-
-                    slot_va = None
-                    if m_slot:
-                        slot_offset = int(m_slot.group(1), 16)
-                        next_va = insn['va'] + insn['length']
-                        slot_va = next_va + slot_offset
-                    elif m_abs:
-                        slot_va = int(m_abs.group(1), 16)
-
-                    if slot_va is not None:
-                        resolved = got_resolutions.get(slot_va)
-                        print(f"[DBG] PANIC_TARGET: indirect call @ {hex(insn['va'])} "
-                              f"slot_va={hex(slot_va)} resolved={hex(resolved) if resolved else None} "
-                              f"panic={hex(panic_va)}")
-                        if resolved == panic_va:
-                            has_indirect_call = True
-                            indirect_call_slot = slot_va
-                            indirect_call_target = t
-                            break
-                    else:
-                        # neither form matched (register-indirect, say). try r2's
-                        # own resolved jump field before giving up.
-                        if insn.get('jump') == panic_va:
-                            print(f"[DBG] PANIC_TARGET: indirect call @ "
-                                  f"{hex(insn['va'])} resolved via r2's own "
-                                  f"jump field -> panic @ {hex(panic_va)}")
-                            return AxisResult('PANIC_TARGET', True,
-                                f"jump -> {hex(t)} -> indirect call @ "
-                                f"{hex(insn['va'])} resolved to panic @ {hex(panic_va)}")
-                        print(f"[DBG] PANIC_TARGET: found indirect call @ "
-                              f"{hex(insn['va'])}: {insn['operands']} "
-                              f"(target genuinely unresolvable -- "
-                              f"NOT counted as reaching panic)")
-                        continue
-            if has_indirect_call:
-                break
-
-        print(f"[DBG] PANIC_TARGET: has_indirect_call={has_indirect_call}")
-        if has_indirect_call:
-            if indirect_call_slot is not None:
-                return AxisResult('PANIC_TARGET', True,
-                    f"jump -> GOT[{hex(indirect_call_slot)}] resolved to panic @ {hex(panic_va)}")
-            for slot, resolved_va in got_resolutions.items():
-                if resolved_va == panic_va:
+                # direct calls were handled by the scan above
+                is_direct = insn.get('jump') is not None and '[' not in insn['operands']
+                if insn['mnem'] != 'call' or is_direct:
+                    continue
+                resolved, how = resolve_indirect_call(insn, deeper[:idx], got_resolutions)
+                print(f"[DBG] PANIC_TARGET: indirect call @ {hex(insn['va'])} "
+                      f"'{insn['operands']}' via {how} -> "
+                      f"{hex(resolved) if resolved else None} panic={hex(panic_va)}")
+                if resolved == panic_va:
                     return AxisResult('PANIC_TARGET', True,
-                        f"jump -> GOT[{hex(slot)}] resolved to panic @ {hex(panic_va)}")
+                        f"jump -> {hex(t)} -> call @ {hex(insn['va'])} via {how} "
+                        f"resolved to panic @ {hex(panic_va)}")
+                # last resort: r2's own resolved jump field
+                if insn.get('jump') == panic_va:
+                    return AxisResult('PANIC_TARGET', True,
+                        f"jump -> {hex(t)} -> indirect call @ "
+                        f"{hex(insn['va'])} resolved via r2 to panic @ {hex(panic_va)}")
 
     return AxisResult('PANIC_TARGET', False,
         f"neither branch leads to panic @ {hex(panic_va)} "
@@ -630,6 +592,80 @@ def extract_registers(op_str: str) -> set[str]:
     return {_REG_ALIASES[m.group(1)] for m in _REG_PATTERN.finditer(op_str.lower())}
 
 
+# ---------------------------------------------------------------------------
+# Indirect call resolution (shared with confirm_checks.py)
+# ---------------------------------------------------------------------------
+
+# instructions whose first operand is read, not written
+_NON_WRITING = {'cmp', 'test', 'push', 'bt'}
+# instructions that write registers they don't name as the first operand
+_IMPLICIT_CLOBBERS = {
+    'mul', 'imul', 'div', 'idiv', 'cqo', 'cdq', 'cwd', 'cdqe', 'cpuid',
+    'rdtsc', 'rdtscp', 'syscall', 'xchg', 'cmpxchg', 'xadd',
+    'lodsb', 'lodsw', 'lodsd', 'lodsq', 'pop', 'leave',
+}
+
+
+def _mem_operand_va(insn: dict) -> Optional[int]:
+    """Address of an instruction's [memory] operand: rip-relative, absolute,
+    or r2's own resolved `ptr` when the text shows a reloc name instead."""
+    ops = insn['operands'].lower()
+    m = re.search(r'\[rip\s*([+-])\s*(0x[0-9a-f]+)\]', ops)
+    if m:
+        off = int(m.group(2), 16)
+        return insn['va'] + insn['length'] + (off if m.group(1) == '+' else -off)
+    m = re.search(r'\[(0x[0-9a-f]+)\]', ops)
+    if m:
+        return int(m.group(1), 16)
+    return insn.get('ptr')
+
+
+def resolve_indirect_call(call_insn: dict, prior_insns: list[dict],
+                          got_resolutions: dict) -> tuple[Optional[int], str]:
+    """Where an indirect call goes, or (None, reason) if it can't be pinned down.
+
+    call qword [slot]  -> the slot's GOT resolution.
+    call reg           -> the most recent write to reg in prior_insns (the
+                          straight-line code before the call, oldest first)
+                          must be `mov reg, [slot]` (GOT resolution) or
+                          `lea reg, [addr]` (addr itself). anything else that
+                          writes reg first, or a jmp/call/ret/conditional jump
+                          in between, leaves it unresolved.
+    """
+    ops = call_insn['operands'].strip().lower()
+    if '[' in ops:
+        slot = _mem_operand_va(call_insn)
+        if slot is None:
+            return None, f"cannot read slot of '{ops}'"
+        return got_resolutions.get(slot), f"GOT[{hex(slot)}]"
+
+    reg = _REG_ALIASES.get(ops)
+    if reg is None:
+        return None, f"unsupported call operand '{ops}'"
+
+    for prev in reversed(prior_insns):
+        mnem = prev['mnem']
+        if mnem in ('jmp', 'call', 'ret') or mnem in COND_JUMPS:
+            return None, f"left straight-line code at {mnem} @ {hex(prev['va'])}"
+        if mnem in _IMPLICIT_CLOBBERS:
+            return None, f"{reg} possibly clobbered by {mnem} @ {hex(prev['va'])}"
+        dst = prev['operands'].split(',', 1)[0]
+        if mnem in _NON_WRITING or '[' in dst or reg not in extract_registers(dst):
+            continue
+        # prev is the last write to reg
+        if mnem == 'mov' and ',' in prev['operands'] and '[' in prev['operands'].split(',', 1)[1]:
+            slot = _mem_operand_va(prev)
+            if slot is None:
+                return None, f"cannot read slot of '{prev['operands']}'"
+            return got_resolutions.get(slot), \
+                f"{reg} <- GOT[{hex(slot)}] @ {hex(prev['va'])}"
+        if mnem == 'lea':
+            addr = _mem_operand_va(prev)
+            return addr, f"{reg} <- lea {hex(addr) if addr else '?'} @ {hex(prev['va'])}"
+        return None, f"{reg} last written by '{mnem} {prev['operands']}' @ {hex(prev['va'])}"
+    return None, f"no load of {reg} before the call in the scanned code"
+
+
 def extract_bracket_operand(op_str: str) -> Optional[str]:
     """Return the substring inside [...] (the memory operand), or None if there isn't one."""
     start = op_str.find('[')
@@ -644,19 +680,138 @@ def extract_bracket_operand(op_str: str) -> Optional[str]:
 PROPAGATING_MNEMS = ('mov', 'lea', 'add', 'sub', 'movzx', 'movsx')
 
 
-def axis_register_consistency(cmp_insn: Optional[dict],
-                               insns_linear: list[dict]) -> AxisResult:
+def _stack_slot(mem_operand: Optional[str]) -> Optional[str]:
+    """A canonical key for a plain stack slot like [rsp + 0x28] or [rbp - 8],
+    or None if the operand is anything else (indexed, non-stack base, ...)."""
+    if mem_operand is None:
+        return None
+    regs = extract_registers(mem_operand)
+    if len(regs) != 1 or not regs <= {'rsp', 'rbp'}:
+        return None
+    return re.sub(r'\s+', '', mem_operand.lower())
+
+
+# instructions that move rsp, after which rsp-relative slot keys no longer
+# name the same memory
+_RSP_MOVERS = ('push', 'pop', 'call', 'ret', 'enter', 'leave')
+
+
+def trace_index_access(checked_regs: set[str], cmp_va: int,
+                       insns_after: list[dict],
+                       insns_before: Optional[list[dict]] = None,
+                       skip_vas: Optional[set[int]] = None
+                       ) -> tuple[Optional[dict], set[str]]:
     """
-    axis 5: the register used in the cmp turns up as part of a memory index
-    later in the function, directly or through a few steps of propagation.
+    find the first memory access, in insns_after (the straight-line code after
+    the cmp), indexed by a register holding the checked value. returns
+    (access_insn, the registers that matched), or (None, set()).
 
-    two things a literal name search misses: width aliasing (edi vs rdi are the
-    same register), and the value being copied into another register before
-    use - `mov rax, rdi; shl rax, 4; mov rbx, [rcx + rax + 8]` accesses through
-    rax, which is derived from the checked register, and still counts.
+    shared by Register Consistency and the access finder in
+    test_access_heuristic.py, so both follow the value the same way.
 
-    same forward-propagation idea as find_checks.py's find_real_access, applied
-    here to verify rather than to discover.
+    what counts as holding the checked value:
+      - width aliases (edi vs rdi are the same register)
+      - a register written from a related one: `mov rax, rdi; shl rax, 4;
+        mov rbx, [rcx + rax + 8]` accesses through rax, which still counts
+      - a stack slot holding the checked value, and any register later loaded
+        from it. at o0 rustc keeps the index in a slot and reloads it: `mov rax,
+        [rsp+0x28]; cmp rax, 0xa; ...; mov rsi, [rsp+0x28]; lea rax, [rsp +
+        rsi*8]`. the slot is related if the checked register was loaded from it
+        right before the cmp (insns_before, oldest first, trusted only if it
+        ends exactly at cmp_va) or stored to it after.
+
+    and what stops counting:
+      - a related register overwritten by mov/lea/movzx/movsx from unrelated
+        sources
+      - a related slot overwritten by an unrelated store; all rsp-relative
+        slots once rsp moves (push/pop/call/...)
+
+    a store to memory is not a register write: `mov [rsp + 8], rax` must not
+    make rsp related.
+
+    skip_vas: accesses already attributed to another check, passed over.
+    """
+    skip_vas = skip_vas or set()
+    related = set(checked_regs)
+    related_slots: set[str] = set()
+
+    if insns_before and 'length' in insns_before[-1] \
+            and insns_before[-1]['va'] + insns_before[-1]['length'] == cmp_va:
+        for prev in reversed(insns_before):
+            if prev['mnem'] in _RSP_MOVERS or prev['mnem'] in COND_JUMPS or prev['mnem'] == 'jmp':
+                break
+            parts = prev['operands'].split(',', 1)
+            if len(parts) != 2 or '[' in parts[0]:
+                continue
+            if not extract_registers(parts[0]) & checked_regs:
+                continue
+            # last write to the checked register before the cmp
+            if prev['mnem'] in ('mov', 'movzx', 'movsx'):
+                slot = _stack_slot(extract_bracket_operand(parts[1]))
+                if slot:
+                    related_slots.add(slot)
+            break
+
+    for insn in insns_after:
+        mnem = insn['mnem']
+        ops = insn['operands']
+
+        if mnem in ('ret', 'ret_far', 'retn'):
+            break
+        # a memory operand in a cmp/test is a second comparison, not the guarded
+        # access. counting it would let an unrelated later cmp pass.
+        if mnem in ('cmp', 'test'):
+            continue
+
+        mem_operand = extract_bracket_operand(ops)
+        if mem_operand is not None and insn['va'] not in skip_vas:
+            mem_regs = extract_registers(mem_operand)
+            # a bare stack slot is a variable, not an indexed access
+            if _stack_slot(mem_operand) is None and mem_regs & related:
+                return insn, mem_regs & related
+
+        if mnem in _RSP_MOVERS:
+            related_slots = {sl for sl in related_slots if 'rsp' not in sl}
+
+        parts = ops.split(',', 1)
+        if len(parts) != 2:
+            continue
+        dst_text, src_text = parts
+
+        # store: mov [slot], reg
+        if '[' in dst_text:
+            slot = _stack_slot(extract_bracket_operand(dst_text))
+            if slot and mnem == 'mov':
+                if extract_registers(src_text) & related:
+                    related_slots.add(slot)
+                else:
+                    related_slots.discard(slot)
+            continue
+
+        dest_regs = extract_registers(dst_text)
+        src_slot = _stack_slot(extract_bracket_operand(src_text))
+        if src_slot is not None:
+            src_related = src_slot in related_slots
+        else:
+            src_related = bool(extract_registers(src_text) & related)
+
+        if mnem in PROPAGATING_MNEMS:
+            if src_related:
+                related |= dest_regs
+            elif mnem in ('mov', 'lea', 'movzx', 'movsx'):
+                # dest fully overwritten from unrelated sources
+                related -= dest_regs
+
+    return None, set()
+
+
+def axis_register_consistency(cmp_insn: Optional[dict],
+                               insns_linear: list[dict],
+                               insns_before: Optional[list[dict]] = None) -> AxisResult:
+    """
+    axis 5: the register used in the cmp, or a value derived from it, indexes a
+    memory access after the cmp. see trace_index_access for what "derived"
+    covers.
     """
     if cmp_insn is None:
         return AxisResult('REGISTER_CONSISTENCY', None,
@@ -667,34 +822,12 @@ def axis_register_consistency(cmp_insn: Optional[dict],
         return AxisResult('REGISTER_CONSISTENCY', False,
                           f"cannot parse register from: {cmp_insn['operands']}")
 
-    related = set(checked_regs)
-
-    for insn in insns_linear[1:]:
-        ops = insn['operands']
-
-        # a memory operand in a cmp/test is a second comparison, not the guarded
-        # access. counting it would let an unrelated later cmp pass this axis.
-        if insn['mnem'] in ('cmp', 'test'):
-            continue
-
-        mem_operand = extract_bracket_operand(ops)
-        if mem_operand is not None:
-            mem_regs = extract_registers(mem_operand)
-            if mem_regs & related:
-                hit = mem_regs & related
-                return AxisResult('REGISTER_CONSISTENCY', True,
-                    f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_regs))}) "
-                    f"used in '{insn['mnem']} {ops}' @ {hex(insn['va'])}")
-
-        # propagation: a related register folded into a destination makes that
-        # destination related too, so a later use of it is still a genuine use
-        if insn['mnem'] in PROPAGATING_MNEMS:
-            parts = ops.split(',', 1)
-            if len(parts) == 2:
-                dest_regs = extract_registers(parts[0])
-                src_regs = extract_registers(parts[1])
-                if src_regs & related:
-                    related |= dest_regs
+    insn, hit = trace_index_access(checked_regs, cmp_insn['va'],
+                                   insns_linear[1:], insns_before)
+    if insn is not None:
+        return AxisResult('REGISTER_CONSISTENCY', True,
+            f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_regs))}) "
+            f"used in '{insn['mnem']} {insn['operands']}' @ {hex(insn['va'])}")
 
     checked_str = '/'.join(sorted(checked_regs))
     return AxisResult('REGISTER_CONSISTENCY', False,
@@ -981,20 +1114,28 @@ def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
 
     end_offset = base_offset + total
     # only the upper reach is checked against the frame boundary. the lower one
-    # is a fixed constant that the bound doesn't move, and measuring it would
-    # assume frame_size is relative to the same register as the access (it comes
-    # from `sub rsp, N`, and rbp is not always a true frame pointer). an inflated
-    # bound pushes the upper reach toward and past 0, which is the tamper this
-    # axis exists to catch.
+    # is a fixed constant that the bound doesn't move. an inflated bound pushes
+    # the upper reach past the top of the locals, which is the tamper this axis
+    # exists to catch.
+    #
+    # where the top of the locals sits depends on the base register:
+    #   rbp: rbp points at the top of the locals, which live at negative
+    #        offsets, so the limit is 0.
+    #   rsp: after `sub rsp, frame_size`, rsp points at the bottom of the
+    #        locals, which run from rsp+0 to rsp+frame_size, so the limit is
+    #        frame_size. above that are the saved registers and return address.
+    # (a push after the prologue moves rsp down and loosens this slightly.)
+    limit = frame_size if base_reg == 'rsp' else 0
+    limit_desc = f"frame_size={frame_size} (rsp-based)" if base_reg == 'rsp' else "0 (rbp-based)"
     reach_high = max(base_offset, end_offset)
-    passed = reach_high <= 0
+    passed = reach_high <= limit
     if passed:
         return AxisResult('STRIDE_CONTAINED', True,
             f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-            f"max_reach={reach_high} <= 0 @ {hex(access_va)}")
+            f"max_reach={reach_high} <= {limit_desc} @ {hex(access_va)}")
     return AxisResult('STRIDE_CONTAINED', False,
         f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-        f"max_reach={reach_high} EXCEEDS 0 (crosses into saved regs/caller frame) @ {hex(access_va)}")
+        f"max_reach={reach_high} EXCEEDS {limit_desc} (crosses into saved regs/caller frame) @ {hex(access_va)}")
 
 
 
@@ -1084,7 +1225,7 @@ def check_address(r2, file_off: int, segs: list,
     ax3, jump_insn = axis_flag_integrity(insns_fwd)
     ax4 = axis_unsigned_condition(jump_insn)
 
-    ax5 = axis_register_consistency(cmp_insn, insns_linear)
+    ax5 = axis_register_consistency(cmp_insn, insns_linear, insns_bwd)
 
     # ja/jnbe accept the bound itself, so stride needs to know which
     jump_mnem = jump_insn['mnem'] if jump_insn else ''

@@ -132,6 +132,24 @@ def find_access_heuristic(insns_linear: list[dict],
                     return va2, f"{detail2} [via taken branch of {insn['mnem']} @ {hex(insn['va'])}]"
                 break  # only the first conditional jump found, same single-jump assumption as the primary scan
 
+        # last resort: follow the value the way Register Consistency does,
+        # through register copies and stack slots. at o0 rustc reloads the
+        # index from its stack slot into another register before the access
+        # (`mov rsi, [rsp+0x28]; lea rax, [rsp + rsi*8]`), which a scan for
+        # the cmp register's name cannot see. only reached when the scans
+        # above found nothing, so rows they already handle are unaffected.
+        from axis_checker import (trace_index_access, extract_registers,
+                                  r2_disasm as ax_disasm, r2_disasm_back)
+        cmp_va = cmp_insn['va']
+        insn3, hit = trace_index_access(
+            extract_registers(cmp_insn['operands']), cmp_va,
+            ax_disasm(r2, cmp_va, window)[1:],
+            r2_disasm_back(r2, cmp_va, 10),
+            skip_vas=claimed)
+        if insn3 is not None:
+            return insn3['va'], (f"{'/'.join(sorted(hit))} (derived from {reg}) indexes "
+                                 f"'{insn3['mnem']} {insn3['operands']}' [via value tracking]")
+
     return None, f"{reg} not found in any unclaimed memory operand within the window"
 
 

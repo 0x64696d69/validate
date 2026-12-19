@@ -31,6 +31,7 @@ are in the same units. it would not work if the two diverged.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import random
 import re
 import shutil
@@ -588,14 +589,30 @@ def patch_no_sink(data: bytearray, cmp_offset: int, access_offset: int,
     return PatchResult(cave_offsets=first_off)
 
 
+def corrupt_method_rng(data: bytes, cmp_offset: int, seed: int = 0) -> random.Random:
+    """the generator that picks the corrupt method for one check.
+
+    seeded from the binary's contents (not its path), the check's cmp offset and
+    a base seed, so the same check in the same build always gets the same method,
+    wherever and whenever the patcher runs, while different checks choose
+    independently. hashlib rather than hash(), which is salted per process."""
+    h = hashlib.sha256()
+    h.update(bytes(data))
+    h.update(cmp_offset.to_bytes(8, 'little'))
+    h.update(seed.to_bytes(8, 'little', signed=True))
+    return random.Random(int.from_bytes(h.digest()[:8], 'little'))
+
+
 def patch_corrupt(data: bytearray, cmp_offset: int, access_offset: int,
-                   corrupt_method: str = 'random', **kwargs) -> PatchResult:
+                   corrupt_method: str = 'random', seed: int = 0,
+                   **kwargs) -> PatchResult:
     """
     redirect cmp+jae to a two-cave trampoline that corrupts the flags, so the
     conditional jump to panic can never fire, then fall through to the access.
 
     methods: stc (set cf=1, 1 byte, no register), xor_rcx (xor rcx,rcx sets zf=1,
-    3 bytes, saves and restores rcx), random (either).
+    3 bytes, saves and restores rcx), random (either, chosen deterministically
+    per check by corrupt_method_rng; vary it with seed).
 
     original site: push <save_reg>(1, xor_rcx only) + jmp cave1(5) + nops
     cave 1:        cmp(n) + corruption + jmp cave2(5)
@@ -618,14 +635,16 @@ def patch_corrupt(data: bytearray, cmp_offset: int, access_offset: int,
 
     # Select corruption method
     if corrupt_method == 'random':
-        name, prefix, corruption, suffix = random.choice(CORRUPT_METHODS)
+        # chosen from the unpatched bytes: data is a fresh copy of the original
+        rng = corrupt_method_rng(data, cmp_offset, seed)
+        name, prefix, corruption, suffix = rng.choice(CORRUPT_METHODS)
     else:
         methods = {m[0]: m for m in CORRUPT_METHODS}
         if corrupt_method not in methods:
             return PatchResult(error=f"unknown corrupt method: {corrupt_method}")
         name, prefix, corruption, suffix = methods[corrupt_method]
 
-    print(f"  [INFO] corrupt method: {name}")
+    print(f"  [INFO] corrupt method: {name} (seed={seed})")
 
     caves = find_caves(bytes(data), JMP_SIZE + 1)
     if not caves:
@@ -820,6 +839,10 @@ def main():
                         help='File offset of panic_bounds_check (hex)')
     parser.add_argument('--bound-delta',  default=0x10, type=lambda x: int(x, 16),
                         help='Amount to add to the CMP immediate bound in wrong_bound (hex, default 0x10)')
+    parser.add_argument('--seed',         default=0, type=int,
+                        help='Base seed for the corrupt method choice (default 0). '
+                             'The choice is deterministic per binary and check; '
+                             'change this to draw a different one')
     parser.add_argument('--out-dir',      default=str(DEFAULT_OUT_DIR),
                         help="Output directory (default: build/binaries next to this script)")
     args = parser.parse_args()
@@ -874,7 +897,7 @@ def main():
         data = bytearray(original)
         result = fn(data, cmp_offset=cmp_offset, access_offset=access_offset,
                     dr_regs=dr_regs, panic_offset=args.panic_offset,
-                    bound_delta=args.bound_delta)
+                    bound_delta=args.bound_delta, seed=args.seed)
 
         if result.error:
             print(f"[FAIL] {variant_name}: {result.error}")

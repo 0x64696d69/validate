@@ -30,6 +30,7 @@ from axis_checker import (   # noqa: E402  (path insert must come first)
     _follow_jumps,
     _find_jump,
     axis_panic_target,
+    resolve_indirect_call,
     parse_got_from_dr_log,
     build_elf_segments,
     file_to_va,
@@ -95,35 +96,29 @@ def axis_panic_target_with_jmp_follow(r2, insns_fwd, panic_va,
                                   f"-> panic @ {hex(panic_va)} [resolved-targets patch]")
 
     if got_resolutions and panic_va is not None:
-        found_call_va = None
-        found_call_text = None
         for t in all_targets:
             if access_va is not None and t >= access_va:
                 continue
             deeper = r2_disasm(r2, t, 16)
             print(f"[DBGPATCH] indirect-call scan of {hex(t)} (16 insns): "
                   f"{[(hex(i['va']), i['mnem'], i['operands']) for i in deeper]}")
-            for insn in deeper:
+            for idx, insn in enumerate(deeper):
                 if access_va is not None and insn['va'] >= access_va:
                     break
-                if insn['mnem'] == 'call' and '[' in insn['operands']:
-                    found_call_va = insn['va']
-                    found_call_text = f"{insn['mnem']} {insn['operands']}"
-                    print(f"[DBGPATCH] *** candidate indirect call @ "
-                          f"{hex(found_call_va)}: '{found_call_text}' ***")
-                    break
-            if found_call_va is not None:
-                break
-        if found_call_va is not None:
-            for slot, resolved_va in got_resolutions.items():
-                if resolved_va == panic_va:
-                    print(f"[DBGPATCH] *** MATCH: call @ {hex(found_call_va)} "
-                          f"'{found_call_text}' -> GOT[{hex(slot)}] -> "
-                          f"panic @ {hex(panic_va)} ***")
+                is_direct = insn.get('jump') is not None and '[' not in insn['operands']
+                if insn['mnem'] != 'call' or is_direct:
+                    continue
+                # resolve this call's own slot (or the register it calls
+                # through), rather than accepting any indirect call as long
+                # as some GOT slot somewhere points at panic
+                resolved, how = resolve_indirect_call(insn, deeper[:idx], got_resolutions)
+                print(f"[DBGPATCH] indirect call @ {hex(insn['va'])} "
+                      f"'{insn['operands']}' via {how} -> "
+                      f"{hex(resolved) if resolved else None}")
+                if resolved == panic_va:
                     return AxisResult('PANIC_TARGET', True,
-                        f"jump -> call @ {hex(found_call_va)} '{found_call_text}' "
-                        f"-> GOT[{hex(slot)}] resolved to panic @ "
-                        f"{hex(panic_va)} [resolved-targets patch]")
+                        f"jump -> call @ {hex(insn['va'])} via {how} "
+                        f"resolved to panic @ {hex(panic_va)} [resolved-targets patch]")
 
     return AxisResult('PANIC_TARGET', False,
         f"neither branch leads to panic @ {hex(panic_va)} "
