@@ -25,27 +25,27 @@ import shutil
 from pathlib import Path
 
 
-def run(cmd, cwd=None, check=False):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def run(command, cwd=None, check=False):
+    return subprocess.run(command, cwd=cwd, capture_output=True, text=True)
 
 
 def find_executables(target_debug_dir: Path, test_mode: bool) -> list[Path]:
-    """test binaries land in deps/ with a hash suffix, so the search differs by
-    mode; build-script helpers and non-elf files are skipped."""
+    # test binaries land in deps/ with a hash suffix, so the search differs by
+    # mode; build-script helpers and non-elf files are skipped.
     search_dir = target_debug_dir / "deps" if test_mode else target_debug_dir
     if not search_dir.is_dir():
         return []
 
-    exes = []
+    executables = []
     for entry in search_dir.iterdir():
         if entry.is_file() and os.access(entry, os.X_OK):
             # skip build-script helpers and non-ELF junk
             if entry.suffix in (".d", ".rlib", ".rmeta", ".so"):
                 continue
-            with open(entry, "rb") as f:
-                if f.read(4) == b"\x7fELF":
-                    exes.append(entry)
-    return exes
+            with open(entry, "rb") as handle:
+                if handle.read(4) == b"\x7fELF":
+                    executables.append(entry)
+    return executables
 
 
 def check_binary(binary_path: Path):
@@ -81,10 +81,10 @@ def check_binary(binary_path: Path):
 
     if not call_sites:
         # still worth showing if the symbol exists at all anywhere in objdump output
-        any_mentions = [l for l in lines if "panic_bounds_check" in l]
+        any_mentions = [mention for mention in lines if "panic_bounds_check" in mention]
         print(f"  (total lines mentioning panic_bounds_check anywhere: {len(any_mentions)})")
-        for l in any_mentions[:10]:
-            print(f"    {l.strip()}")
+        for mention in any_mentions[:10]:
+            print(f"    {mention.strip()}")
 
 
 def main():
@@ -119,15 +119,15 @@ def main():
     # cargo prints useful info (test binary names, etc) on stderr even on success
     print(result.stderr[-1500:])
 
-    exes = find_executables(target_debug_dir, test_mode)
-    if not exes:
+    executables = find_executables(target_debug_dir, test_mode)
+    if not executables:
         print(f"[WARN] no executables found under "
               f"{target_debug_dir / 'deps' if test_mode else target_debug_dir}")
         return
 
-    print(f"\nFound {len(exes)} executable(s): {[e.name for e in exes]}")
-    for exe in exes:
-        check_binary(exe)
+    print(f"\nFound {len(executables)} executable(s): {[executable_path.name for executable_path in executables]}")
+    for executable in executables:
+        check_binary(executable)
 
 
 if __name__ == "__main__":

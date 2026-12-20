@@ -1,10 +1,8 @@
-"""
-aggregate.py - one table of axis_checker verdicts, per variant and opt level.
-
-    python3 aggregate.py <binary_name> [--results-dir DIR] [--opt-level LEVEL] [--csv]
-
-omit binary_name to aggregate everything in results-dir.
-"""
+# aggregate.py - one table of axis_checker verdicts, per variant and opt level.
+#
+#     python3 aggregate.py <binary_name> [--results-dir DIR] [--opt-level LEVEL] [--csv]
+#
+# omit binary_name to aggregate everything in results-dir.
 
 import json, sys, csv, io, glob, os, re, argparse
 from pathlib import Path
@@ -29,12 +27,12 @@ AXIS_TO_VERDICT = {
 
 def get_failing_detail(check: dict) -> str:
     verdict = check.get('verdict', '')
-    axis_name = next((k for k, v in AXIS_TO_VERDICT.items() if v == verdict), None)
+    axis_name = next((axis_key for axis_key, axis_value in AXIS_TO_VERDICT.items() if axis_value == verdict), None)
     if axis_name is None:
         return ''
-    for ax in check.get('axes', []):
-        if ax.get('axis') == axis_name and ax.get('passed') is False:
-            return ax.get('detail', '')
+    for axis_result in check.get('axes', []):
+        if axis_result.get('axis') == axis_name and axis_result.get('passed') is False:
+            return axis_result.get('detail', '')
     return ''
 
 
@@ -52,14 +50,14 @@ def parse_results(binary_name: str | None, results_dir: str,
 
     rows = []
     for path in sorted(glob.glob(pattern)):
-        fname      = Path(path).stem
+        file_name      = Path(path).stem
         opt        = Path(path).parent.name
         label_full = Path(path).parts[-3]   # the {binary}_{cmp_va} directory name
 
         variant = None
-        for v in sorted(VARIANTS, key=len, reverse=True):
-            if fname.endswith('_' + v):
-                variant = v
+        for variant_name in sorted(VARIANTS, key=len, reverse=True):
+            if file_name.endswith('_' + variant_name):
+                variant = variant_name
                 break
         if variant is None:
             continue
@@ -67,14 +65,14 @@ def parse_results(binary_name: str | None, results_dir: str,
         if binary_name is not None:
             # binary_name is known exactly, so slice by its length
             binary = binary_name
-            label  = fname[len(binary_name)+1:-len(variant)-1]
+            label  = file_name[len(binary_name)+1:-len(variant)-1]
         else:
             # nothing known up front, so split the directory name on the trailing
             # _0x... - the same convention plot_results.py uses
-            m = re.search(r'_(0x[0-9a-fA-F]+)$', label_full)
-            if m:
-                label  = m.group(1)
-                binary = label_full[:m.start()]
+            match = re.search(r'_(0x[0-9a-fA-F]+)$', label_full)
+            if match:
+                label  = match.group(1)
+                binary = label_full[:match.start()]
             else:
                 binary = label_full.split('_')[0]
                 label  = ('_'.join(label_full.split('_')[1:])
@@ -88,9 +86,9 @@ def parse_results(binary_name: str | None, results_dir: str,
             check   = checks[0]
             verdict = check.get('verdict', 'UNRESOLVABLE')
             detail  = get_failing_detail(check) if verdict != 'VALID' else ''
-        except Exception as e:
+        except Exception as error:
             verdict = 'ERROR'
-            detail  = str(e)
+            detail  = str(error)
         rows.append({
             'binary':    binary,
             'label':     label,
@@ -100,38 +98,38 @@ def parse_results(binary_name: str | None, results_dir: str,
             'detail':    detail,
         })
 
-    variant_order = {v: i for i, v in enumerate(VARIANTS)}
-    rows.sort(key=lambda r: (r['binary'], r['label'], r['opt_level'],
-                             variant_order.get(r['variant'], 99)))
+    variant_order = {variant_name: i for i, variant_name in enumerate(VARIANTS)}
+    rows.sort(key=lambda row: (row['binary'], row['label'], row['opt_level'],
+                             variant_order.get(row['variant'], 99)))
     return rows
 
 
 def render_markdown(rows: list[dict], show_opt: bool, show_binary: bool = False) -> str:
-    binary_col = (f"| {'Binary':<18} " if show_binary else "")
-    binary_sep = ('|' + '-'*20 if show_binary else "")
+    binary_column = (f"| {'Binary':<18} " if show_binary else "")
+    binary_separator = ('|' + '-'*20 if show_binary else "")
     if show_opt:
-        header = (f"{binary_col}| {'Label':<20} | {'Opt':<12} | {'Variant':<15} |"
+        header = (f"{binary_column}| {'Label':<20} | {'Opt':<12} | {'Variant':<15} |"
                   f" {'Verdict':<22} | Detail |")
-        sep    = (f"{binary_sep}|" + '-'*22 + '|' + '-'*14 + '|' + '-'*17 + '|'
+        separator    = (f"{binary_separator}|" + '-'*22 + '|' + '-'*14 + '|' + '-'*17 + '|'
                   + '-'*24 + '|' + '-'*50 + '|')
     else:
-        header = (f"{binary_col}| {'Label':<20} | {'Variant':<15} |"
+        header = (f"{binary_column}| {'Label':<20} | {'Variant':<15} |"
                   f" {'Verdict':<22} | Detail |")
-        sep    = (f"{binary_sep}|" + '-'*22 + '|' + '-'*17 + '|'
+        separator    = (f"{binary_separator}|" + '-'*22 + '|' + '-'*17 + '|'
                   + '-'*24 + '|' + '-'*50 + '|')
-    lines = [header, sep]
-    for r in rows:
-        detail = r['detail'][:47] + '...' if len(r['detail']) > 50 else r['detail']
-        prefix = f"| {r['binary']:<18} " if show_binary else ""
+    lines = [header, separator]
+    for row in rows:
+        detail = row['detail'][:47] + '...' if len(row['detail']) > 50 else row['detail']
+        prefix = f"| {row['binary']:<18} " if show_binary else ""
         if show_opt:
             lines.append(
-                f"{prefix}| {r['label']:<20} | {r['opt_level']:<12} | {r['variant']:<15} |"
-                f" {r['verdict']:<22} | {detail} |"
+                f"{prefix}| {row['label']:<20} | {row['opt_level']:<12} | {row['variant']:<15} |"
+                f" {row['verdict']:<22} | {detail} |"
             )
         else:
             lines.append(
-                f"{prefix}| {r['label']:<20} | {r['variant']:<15} |"
-                f" {r['verdict']:<22} | {detail} |"
+                f"{prefix}| {row['label']:<20} | {row['variant']:<15} |"
+                f" {row['verdict']:<22} | {detail} |"
             )
     return '\n'.join(lines)
 
@@ -141,14 +139,14 @@ def render_csv(rows: list[dict], show_binary: bool = False) -> str:
     writer = csv.writer(out)
     if show_binary:
         writer.writerow(['binary', 'label', 'opt_level', 'variant', 'verdict', 'detail'])
-        for r in rows:
-            writer.writerow([r['binary'], r['label'], r['opt_level'], r['variant'],
-                             r['verdict'], r['detail']])
+        for row in rows:
+            writer.writerow([row['binary'], row['label'], row['opt_level'], row['variant'],
+                             row['verdict'], row['detail']])
     else:
         writer.writerow(['label', 'opt_level', 'variant', 'verdict', 'detail'])
-        for r in rows:
-            writer.writerow([r['label'], r['opt_level'], r['variant'],
-                             r['verdict'], r['detail']])
+        for row in rows:
+            writer.writerow([row['label'], row['opt_level'], row['variant'],
+                             row['verdict'], row['detail']])
     return out.getvalue()
 
 
@@ -170,8 +168,8 @@ def main():
 
     show_binary = args.binary_name is None
 
-    # Show opt column only when multiple opt levels present
-    opt_levels = set(r['opt_level'] for r in rows)
+    # show opt column only when multiple opt levels present
+    opt_levels = set(row['opt_level'] for row in rows)
     show_opt   = len(opt_levels) > 1 or args.opt_level is None
 
     if args.csv:

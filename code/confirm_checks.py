@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""
-confirm_checks.py - which of the logged hits are real bounds checks?
-
-dr_script.sh's client logs a hit whenever the register pair matched the
-index/bound you asked for, and that can match more than one cmp in a program (a
-loop's own range test, say). this reads the log and asks, hit by hit, whether the
-jump actually reaches panic_bounds_check.
-
-the answer comes from axis_checker's own axis_panic_target and its helpers,
-imported rather than reimplemented, since that logic is already proven on real
-binaries.
-
-    python3 confirm_checks.py <binary> <reg77_hits.log> <patterns.json>
-"""
+# confirm_checks.py - which of the logged hits are real bounds checks?
+#
+# dr_script.sh's client logs a hit whenever the register pair matched the
+# index/bound you asked for, and that can match more than one cmp in a program (a
+# loop's own range test, say). this reads the log and asks, hit by hit, whether the
+# jump actually reaches panic_bounds_check.
+#
+# the answer comes from axis_checker's own axis_panic_target and its helpers,
+# imported rather than reimplemented, since that logic is already proven on real
+# binaries.
+#
+#     python3 confirm_checks.py <binary> <reg77_hits.log> <patterns.json>
 
 from __future__ import annotations
 
@@ -26,7 +24,7 @@ import r2pipe
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from axis_checker import (   # noqa: E402  (path insert must come first)
-    r2_disasm,
+    r2_disassemble,
     _follow_jumps,
     _find_jump,
     axis_panic_target,
@@ -39,108 +37,103 @@ from axis_checker import (   # noqa: E402  (path insert must come first)
 from panic_locator import PanicLocator, STATIC_CHAIN, VEC_CHAIN   # noqa: E402
 
 
-def _resolve_one_jmp_hop(r2, t):
-    """one hop: if t is itself a jmp, return its destination.
+def resolve_one_jump_hop(r2, target):
+    # one hop: if target is itself a jmp, return its destination.
+    #
+    # matches the shape actually observed - jcc taken -> safe path, fallthrough ->
+    # a single jmp -> the real panic call.
+    instructions = r2_disassemble(r2, target, 1)
+    if instructions and instructions[0]['mnem'] == 'jmp' and instructions[0]['jump'] is not None:
+        return instructions[0]['jump']
+    return target
 
-    matches the shape actually observed - jcc taken -> safe path, fallthrough ->
-    a single jmp -> the real panic call.
-    """
-    insn = r2_disasm(r2, t, 1)
-    if insn and insn[0]['mnem'] == 'jmp' and insn[0]['jump'] is not None:
-        return insn[0]['jump']
-    return t
 
-
-def axis_panic_target_with_jmp_follow(r2, insns_fwd, panic_va,
+def axis_panic_target_with_jump_follow(r2, instructions_forward, panic_va,
                                        got_resolutions=None, access_va=None):
-    """
-    a local copy of axis_panic_target that resolves jmp targets once, up front,
-    used only to try a candidate fix before it goes near the real one.
-
-    it prints its own [DBGPATCH] trace, because the original's [DBG] lines only
-    ever describe its own attempt.
-    """
+    # a local copy of axis_panic_target that resolves jmp targets once, up front,
+    # used only to try a candidate fix before it goes near the real one.
+    #
+    # it prints its own [dbgpatch] trace, because the original's [dbg] lines only
+    # ever describe its own attempt.
     if panic_va is None:
         return AxisResult('PANIC_TARGET', None, 'skipped - panic VA unavailable')
-    jump_insn = _find_jump(insns_fwd)
-    if jump_insn is None:
+    jump_instruction = _find_jump(instructions_forward)
+    if jump_instruction is None:
         return AxisResult('PANIC_TARGET', None, 'skipped - no conditional jump found')
 
     raw_targets = set()
-    if jump_insn['jump'] is not None:
-        raw_targets.add(jump_insn['jump'])
-    raw_targets.add(jump_insn['va'] + jump_insn['length'])
+    if jump_instruction['jump'] is not None:
+        raw_targets.add(jump_instruction['jump'])
+    raw_targets.add(jump_instruction['va'] + jump_instruction['length'])
 
-    all_targets = {_resolve_one_jmp_hop(r2, t) for t in raw_targets}
-    print(f"[DBGPATCH] raw_targets={[hex(t) for t in raw_targets]} "
-          f"resolved_targets={[hex(t) for t in all_targets]}")
+    all_targets = {resolve_one_jump_hop(r2, target) for target in raw_targets}
+    print(f"[DBGPATCH] raw_targets={[hex(target) for target in raw_targets]} "
+          f"resolved_targets={[hex(target) for target in all_targets]}")
 
     if panic_va in all_targets:
         return AxisResult('PANIC_TARGET', True,
                           f"jump -> panic_bounds_check @ {hex(panic_va)}")
 
-    for t in all_targets:
-        if access_va is not None and t >= access_va:
+    for target in all_targets:
+        if access_va is not None and target >= access_va:
             continue
-        deeper = r2_disasm(r2, t, 5)
-        print(f"[DBGPATCH] direct-call scan of {hex(t)} (5 insns): "
+        deeper = r2_disassemble(r2, target, 5)
+        print(f"[DBGPATCH] direct-call scan of {hex(target)} (5 insns): "
               f"{[(hex(i['va']), i['mnem'], i['operands']) for i in deeper]}")
-        for insn in deeper:
-            if access_va is not None and insn['va'] >= access_va:
+        for instruction in deeper:
+            if access_va is not None and instruction['va'] >= access_va:
                 break
-            if insn['mnem'] == 'call' and insn['jump'] == panic_va:
-                print(f"[DBGPATCH] *** MATCH: call @ {hex(insn['va'])} "
-                      f"'{insn['mnem']} {insn['operands']}' -> panic directly ***")
+            if instruction['mnem'] == 'call' and instruction['jump'] == panic_va:
+                print(f"[DBGPATCH] *** MATCH: call @ {hex(instruction['va'])} "
+                      f"'{instruction['mnem']} {instruction['operands']}' -> panic directly ***")
                 return AxisResult('PANIC_TARGET', True,
-                                  f"jump -> {hex(t)} -> call @ {hex(insn['va'])} "
+                                  f"jump -> {hex(target)} -> call @ {hex(instruction['va'])} "
                                   f"-> panic @ {hex(panic_va)} [resolved-targets patch]")
 
     if got_resolutions and panic_va is not None:
-        for t in all_targets:
-            if access_va is not None and t >= access_va:
+        for target in all_targets:
+            if access_va is not None and target >= access_va:
                 continue
-            deeper = r2_disasm(r2, t, 16)
-            print(f"[DBGPATCH] indirect-call scan of {hex(t)} (16 insns): "
+            deeper = r2_disassemble(r2, target, 16)
+            print(f"[DBGPATCH] indirect-call scan of {hex(target)} (16 insns): "
                   f"{[(hex(i['va']), i['mnem'], i['operands']) for i in deeper]}")
-            for idx, insn in enumerate(deeper):
-                if access_va is not None and insn['va'] >= access_va:
+            for index, instruction in enumerate(deeper):
+                if access_va is not None and instruction['va'] >= access_va:
                     break
-                is_direct = insn.get('jump') is not None and '[' not in insn['operands']
-                if insn['mnem'] != 'call' or is_direct:
+                is_direct = instruction.get('jump') is not None and '[' not in instruction['operands']
+                if instruction['mnem'] != 'call' or is_direct:
                     continue
                 # resolve this call's own slot (or the register it calls
                 # through), rather than accepting any indirect call as long
                 # as some GOT slot somewhere points at panic
-                resolved, how = resolve_indirect_call(insn, deeper[:idx], got_resolutions)
-                print(f"[DBGPATCH] indirect call @ {hex(insn['va'])} "
-                      f"'{insn['operands']}' via {how} -> "
+                resolved, how = resolve_indirect_call(instruction, deeper[:index], got_resolutions)
+                print(f"[DBGPATCH] indirect call @ {hex(instruction['va'])} "
+                      f"'{instruction['operands']}' via {how} -> "
                       f"{hex(resolved) if resolved else None}")
                 if resolved == panic_va:
                     return AxisResult('PANIC_TARGET', True,
-                        f"jump -> call @ {hex(insn['va'])} via {how} "
+                        f"jump -> call @ {hex(instruction['va'])} via {how} "
                         f"resolved to panic @ {hex(panic_va)} [resolved-targets patch]")
 
     return AxisResult('PANIC_TARGET', False,
         f"neither branch leads to panic @ {hex(panic_va)} "
-        f"(raw targets: {[hex(t) for t in raw_targets]}, "
-        f"resolved targets: {[hex(t) for t in all_targets]}) "
+        f"(raw targets: {[hex(target) for target in raw_targets]}, "
+        f"resolved targets: {[hex(target) for target in all_targets]}) "
         f"[resolved-targets patch also failed]")
 
 
 def parse_relative_relocations(binary_path: str) -> dict[int, int]:
-    """
-    R_X86_64_RELATIVE relocations read straight out of the ELF ->
-    {got_slot_va: resolved_va}.
-
-    a pie fills its internal function pointers from these, at a fixed addend,
-    before main() runs - so the answer is in the file whether or not that path
-    ever executes. on a real o0stripped binary the slot the panic call reads
-    resolves to exactly the address panic_locator finds by pattern.
-    """
+    # R_X86_64_RELATIVE relocations read straight out of the ELF ->
+    # {got_slot_va: resolved_va}.
+    #
+    # a pie fills its internal function pointers from these, at a fixed addend,
+    # before main() runs - so the answer is in the file whether or not that path
+    # ever executes. on a real o0stripped binary the slot the panic call reads
+    # resolves to exactly the address panic_locator finds by pattern.
     import struct
 
-    with open(binary_path, 'rb') as f:
-        data = f.read()
+    with open(binary_path, 'rb') as handle:
+        data = handle.read()
 
     if data[:4] != b'\x7fELF':
         raise ValueError("Not ELF")
@@ -157,18 +150,18 @@ def parse_relative_relocations(binary_path: str) -> dict[int, int]:
     relocations: dict[int, int] = {}
 
     for i in range(e_shnum):
-        sh_off = e_shoff + i * e_shentsize
-        sh_type = struct.unpack_from(endian + 'I', data, sh_off + 4)[0]
+        section_offset = e_shoff + i * e_shentsize
+        sh_type = struct.unpack_from(endian + 'I', data, section_offset + 4)[0]
         if sh_type != SHT_RELA:
             continue
-        sh_offset = struct.unpack_from(endian + 'Q', data, sh_off + 24)[0]
-        sh_size   = struct.unpack_from(endian + 'Q', data, sh_off + 32)[0]
+        sh_offset = struct.unpack_from(endian + 'Q', data, section_offset + 24)[0]
+        sh_size   = struct.unpack_from(endian + 'Q', data, section_offset + 32)[0]
 
         for j in range(sh_size // RELA_ENTSIZE):
-            entry_off = sh_offset + j * RELA_ENTSIZE
-            r_offset = struct.unpack_from(endian + 'Q', data, entry_off)[0]
-            r_info   = struct.unpack_from(endian + 'Q', data, entry_off + 8)[0]
-            r_addend = struct.unpack_from(endian + 'q', data, entry_off + 16)[0]
+            entry_offset = sh_offset + j * RELA_ENTSIZE
+            r_offset = struct.unpack_from(endian + 'Q', data, entry_offset)[0]
+            r_info   = struct.unpack_from(endian + 'Q', data, entry_offset + 8)[0]
+            r_addend = struct.unpack_from(endian + 'q', data, entry_offset + 16)[0]
             if (r_info & 0xffffffff) == R_X86_64_RELATIVE:
                 relocations[r_offset] = r_addend
 
@@ -176,16 +169,14 @@ def parse_relative_relocations(binary_path: str) -> dict[int, int]:
 
 
 def get_panic_vas(binary_path: str, patterns_path: str) -> dict[str, int]:
-    """
-    {variant: static_elf_va} for every valid chain.
-
-    PanicFunction.addr is a file offset, not a va, so it has to go through the
-    segments first. skipping that gave a constant ~0x1000 error - one page, the
-    gap between the two for the first loadable segment.
-    """
-    with open(binary_path, 'rb') as f:
-        data = f.read()
-    segs = build_elf_segments(data)
+    # {variant: static_elf_va} for every valid chain.
+    #
+    # PanicFunction.address is a file offset, not a va, so it has to go through the
+    # segments first. skipping that gave a constant ~0x1000 error - one page, the
+    # gap between the two for the first loadable segment.
+    with open(binary_path, 'rb') as handle:
+        data = handle.read()
+    segments = build_elf_segments(data)
 
     locator = PanicLocator(binary_path, patterns_path)
     chains = locator.locate()
@@ -194,41 +185,39 @@ def get_panic_vas(binary_path: str, patterns_path: str) -> dict[str, int]:
         if not chain.chain_valid:
             continue
         entry_name = STATIC_CHAIN[0] if chain.variant == 'static' else VEC_CHAIN[0]
-        pf = chain.functions.get(entry_name)
-        if pf is None:
+        panic_function = chain.functions.get(entry_name)
+        if panic_function is None:
             continue
-        va = file_to_va(segs, pf.addr)
+        va = file_to_va(segments, panic_function.address)
         if va is None:
             print(f"[WARN] {entry_name}: file_to_va failed for file offset "
-                  f"{hex(pf.addr)} - no matching segment", file=sys.stderr)
+                  f"{hex(panic_function.address)} - no matching segment", file=sys.stderr)
             continue
         out[chain.variant] = va
     return out
 
 
 def parse_hits(log_path: str) -> tuple[int, list[tuple[int, int]]]:
-    """
-    Returns (load_base, [(hit_index, cmp_static_va), ...]).
-    cmp_static_va is already load_base-adjusted - same units as panic_va.
-    """
+    # returns (load_base, [(hit_index, cmp_static_va), ...]).
+    # cmp_static_va is already load_base-adjusted - same units as panic_va.
     load_base = 0
     raw_hits: list[tuple[int, int]] = []
-    with open(log_path) as f:
-        for line in f:
-            m = re.match(r'load_base=(0x[0-9a-fA-F]+)', line)
-            if m:
-                load_base = int(m.group(1), 16)
+    with open(log_path) as handle:
+        for line in handle:
+            match = re.match(r'load_base=(0x[0-9a-fA-F]+)', line)
+            if match:
+                load_base = int(match.group(1), 16)
                 continue
-            m = re.search(r'\[#(\d+)\] hit at (0x[0-9a-fA-F]+)', line)
-            if m:
-                raw_hits.append((int(m.group(1)), int(m.group(2), 16)))
+            match = re.search(r'\[#(\d+)\] hit at (0x[0-9a-fA-F]+)', line)
+            if match:
+                raw_hits.append((int(match.group(1)), int(match.group(2), 16)))
 
     if load_base == 0:
         print("[WARN] no load_base= line found - assuming addresses in the "
               "log are already static (unlikely unless you edited it)",
               file=sys.stderr)
 
-    hits = [(idx, va - load_base) for idx, va in raw_hits]
+    hits = [(index, va - load_base) for index, va in raw_hits]
     return load_base, hits
 
 
@@ -246,7 +235,7 @@ def main():
               "in patterns.json - nothing to confirm against.", file=sys.stderr)
         sys.exit(1)
     print(f"[INFO] panic targets: "
-          f"{', '.join(f'{v}={hex(a)}' for v, a in panic_vas.items())}")
+          f"{', '.join(f'{name}={hex(address)}' for name, address in panic_vas.items())}")
 
     load_base, hits = parse_hits(log_path)
     if not hits:
@@ -280,38 +269,38 @@ def main():
                     suppressed_count_per_cmp[cmp_va] += 1
                 continue
 
-            insns_fwd = _follow_jumps(r2, cmp_va)
+            instructions_forward = _follow_jumps(r2, cmp_va)
             got_dynamic = parse_got_from_dr_log(log_path, hit_index)
             got = {**static_relocations, **got_dynamic}
 
             print(f"[DEBUG] hit #{hit_index} cmp_va={hex(cmp_va)}")
             print(f"[DEBUG]   insns_fwd: "
-                  f"{[(hex(i['va']), i['mnem']) for i in insns_fwd]}")
+                  f"{[(hex(i['va']), i['mnem']) for i in instructions_forward]}")
             print(f"[DEBUG]   got_dynamic (from log): "
-                  f"{ {hex(k): hex(v) for k, v in got_dynamic.items()} if got_dynamic else '(empty)'}")
+                  f"{ {hex(key): hex(name) for key, name in got_dynamic.items()} if got_dynamic else '(empty)'}")
             print(f"[DEBUG]   got total (static + dynamic): {len(got)} entries")
 
             confirmed = False
             best_detail = None
             for variant, panic_va in panic_vas.items():
-                res = axis_panic_target(r2, insns_fwd, panic_va,
+                result = axis_panic_target(r2, instructions_forward, panic_va,
                                         got_resolutions=got)
-                if res.passed:
+                if result.passed:
                     confirmed = True
-                    best_detail = f"[{variant}] ORIGINAL: {res.detail}"
+                    best_detail = f"[{variant}] ORIGINAL: {result.detail}"
                     break
 
-                res_patched = axis_panic_target_with_jmp_follow(
-                    r2, insns_fwd, panic_va, got_resolutions=got)
-                if res_patched.passed:
+                result_patched = axis_panic_target_with_jump_follow(
+                    r2, instructions_forward, panic_va, got_resolutions=got)
+                if result_patched.passed:
                     confirmed = True
-                    best_detail = (f"[{variant}] original FAILED ({res.detail}) "
-                                   f"-- PATCHED CONFIRMED: {res_patched.detail}")
+                    best_detail = (f"[{variant}] original FAILED ({result.detail}) "
+                                   f"-- PATCHED CONFIRMED: {result_patched.detail}")
                     break
 
                 if best_detail is None:
-                    best_detail = (f"[{variant}] original: {res.detail} | "
-                                   f"patched: {res_patched.detail}")
+                    best_detail = (f"[{variant}] original: {result.detail} | "
+                                   f"patched: {result_patched.detail}")
 
             verdict_cache[cmp_va] = (confirmed, best_detail)
             if show_this_row:

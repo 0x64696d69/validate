@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""
-generate_github_input_files.py - the manual counterpart to
-generate_input_files.py, for the github binaries.
-
-their cmp_va's were found and confirmed by hand rather than by value matching:
-run confirm_checks.py, take the static va it reports for the panic target, find
-that same function in ghidra, and the difference is the offset for that binary.
-re-derive it per binary and re-check it per opt level - an offset derived one
-way does not carry over, which is why nothing here computes it automatically.
-
-rows are appended into the same inputs/inp_<opt>.txt files the other generator
-writes, and old rows for the binaries listed below are dropped first, so a rerun
-corrects rather than accumulates.
-
-static_cmp_va = ghidra_address - ghidra_offset
-
-    python3 generate_github_input_files.py
-"""
+# generate_github_input_files.py - the manual counterpart to
+# generate_input_files.py, for the github binaries.
+#
+# their cmp_va's were found and confirmed by hand rather than by value matching:
+# run confirm_checks.py, take the static va it reports for the panic target, find
+# that same function in ghidra, and the difference is the offset for that binary.
+# re-derive it per binary and re-check it per opt level - an offset derived one
+# way does not carry over, which is why nothing here computes it automatically.
+#
+# rows are appended into the same inputs/inp_<opt>.txt files the other generator
+# writes, and old rows for the binaries listed below are dropped first, so a rerun
+# corrects rather than accumulates.
+#
+# static_cmp_va = ghidra_address - ghidra_offset
+#
+#     python3 generate_github_input_files.py
 
 from __future__ import annotations
 
@@ -66,20 +64,20 @@ def find_access_va(binary_path: Path, cmp_va_hex: str) -> str | None:
         [sys.executable, str(SCRIPT_DIR / 'find_access_for_cmp.py'),
          str(binary_path), cmp_va_hex],
         capture_output=True, text=True)
-    m = re.search(r'access_va=(0x[0-9a-fA-F]+|None)', result.stdout)
-    if not m or m.group(1) == 'None':
+    match = re.search(r'access_va=(0x[0-9a-fA-F]+|None)', result.stdout)
+    if not match or match.group(1) == 'None':
         print(f"[WARN] {binary_path}: find_access_for_cmp.py found no "
               f"access_va for {cmp_va_hex}", file=sys.stderr)
         print(f"        stdout: {result.stdout.strip()}", file=sys.stderr)
         return None
-    return m.group(1)
+    return match.group(1)
 
 
 def load_existing_rows(path: Path, purge_binaries: set[str] = frozenset()
                         ) -> tuple[list[str], set[tuple[str, str]]]:
-    """existing non-comment lines, plus the set of (binary, cmp_va) already
-    present - after dropping any line whose binary is in purge_binaries, so a
-    rerun replaces stale rows instead of keeping both."""
+    # existing non-comment lines, plus the set of (binary, cmp_va) already
+    # present - after dropping any line whose binary is in purge_binaries, so a
+    # rerun replaces stale rows instead of keeping both.
     if not path.exists():
         return [], set()
     lines = []
@@ -110,17 +108,17 @@ def main():
 
     by_opt: dict[str, tuple[list[str], set[tuple[str, str]]]] = {}
 
-    for binary, opt, ghidra_addr, ghidra_offset, binary_arg in MANUAL_GITHUB_CHECKS:
+    for binary, opt, ghidra_address, ghidra_offset, binary_arg in MANUAL_GITHUB_CHECKS:
         if opt not in by_opt:
             out_path = INPUTS_DIR / f"inp_{opt}.txt"
             purged_lines, _ = load_existing_rows(out_path, purge_binaries=binaries_per_opt[opt])
             # re-derive `seen` from the now-purged lines only
-            seen = {(p.split('\t')[0], p.split('\t')[1]) for p in purged_lines
-                    if len(p.split('\t')) >= 2}
+            seen = {(purged_line.split('\t')[0], purged_line.split('\t')[1]) for purged_line in purged_lines
+                    if len(purged_line.split('\t')) >= 2}
             by_opt[opt] = (purged_lines, seen)
         existing_lines, seen = by_opt[opt]
 
-        static_va = ghidra_addr - ghidra_offset
+        static_va = ghidra_address - ghidra_offset
         cmp_va_hex = hex(static_va)
 
         if (binary, cmp_va_hex) in seen:
@@ -132,7 +130,7 @@ def main():
         access_va = find_access_va(binary_path, cmp_va_hex)
         if access_va is None:
             print(f"[SKIP] {binary}/{opt}: cmp_va={cmp_va_hex} (from Ghidra "
-                  f"{hex(ghidra_addr)} - {hex(ghidra_offset)}) but access_va "
+                  f"{hex(ghidra_address)} - {hex(ghidra_offset)}) but access_va "
                   f"lookup failed -- needs manual review, not adding a row.",
                   file=sys.stderr)
             continue
@@ -140,7 +138,7 @@ def main():
         row = f"{binary}\t{cmp_va_hex}\t{access_va}\t{opt}\t{binary_arg}"
         existing_lines.append(row)
         seen.add((binary, cmp_va_hex))
-        print(f"[OK] {binary}/{opt}: ghidra {hex(ghidra_addr)} - "
+        print(f"[OK] {binary}/{opt}: ghidra {hex(ghidra_address)} - "
               f"{hex(ghidra_offset)} = cmp_va={cmp_va_hex} access_va={access_va}")
 
     for opt, (lines, _) in by_opt.items():

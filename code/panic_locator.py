@@ -1,24 +1,23 @@
-"""locate the panic_bounds_check chain in one binary.
-
-patterns.json holds, per variant and opt level, every function of the chain with
-its byte pattern and how the next one is reached:
-
-  {"static": {"o3stripped": {"panic_bounds_check": {"size": 48,
-     "call_method": "call_e8", "pattern": "48 83 ec ..."}, ...}},
-   "vec":    {...}}
-
-call_method is how the *next* function in the chain is reached from this one.
-null means the chain ends here (rust_begin_unwind). the order is fixed:
-
-  static: panic_bounds_check -> panic_fmt -> panic_fmt_helper1 ->
-          panic_fmt_helper2 -> rust_begin_unwind
-  vec:    panic_bounds_check_vec -> panic_fmt_vec -> panic_fmt_helper1_vec ->
-          rust_begin_unwind
-
-the first function is the anchor and is found by pattern. the rest are found by
-following the call when that works, and only fall back to pattern matching when
-it doesn't.
-"""
+# locate the panic_bounds_check chain in one binary.
+#
+# patterns.json holds, per variant and opt level, every function of the chain with
+# its byte pattern and how the next one is reached:
+#
+#   {"static": {"o3stripped": {"panic_bounds_check": {"size": 48,
+#      "call_method": "call_e8", "pattern": "48 83 ec ..."}, ...}},
+#    "vec":    {...}}
+#
+# call_method is how the *next* function in the chain is reached from this one.
+# null means the chain ends here (rust_begin_unwind). the order is fixed:
+#
+#   static: panic_bounds_check -> panic_fmt -> panic_fmt_helper1 ->
+#           panic_fmt_helper2 -> rust_begin_unwind
+#   vec:    panic_bounds_check_vec -> panic_fmt_vec -> panic_fmt_helper1_vec ->
+#           rust_begin_unwind
+#
+# the first function is the anchor and is found by pattern. the rest are found by
+# following the call when that works, and only fall back to pattern matching when
+# it doesn't.
 
 from __future__ import annotations
 
@@ -49,7 +48,7 @@ VEC_CHAIN = [
 @dataclass
 class PanicFunction:
     name: str
-    addr: int  # file offset
+    address: int  # file offset
     size: int
     variant: str
     opt_level: str
@@ -64,13 +63,13 @@ class PanicChain:
 
 @dataclass
 class OptDetectionResult:
-    func_levels: dict[str, set[str]]
+    function_levels: dict[str, set[str]]
     intersection: set[str]
     union: set[str]
 
 
 def pattern_to_regex(pattern: str) -> re.Pattern:
-    """'48 83 ?? e8' -> compiled bytes regex, with ?? as a wildcard byte."""
+    # '48 83 ?? e8' -> compiled bytes regex, with ?? as a wildcard byte.
     parts = []
     i = 0
     while i < len(pattern):
@@ -85,11 +84,11 @@ def is_placeholder(pattern: str) -> bool:
 def find_pattern(data: bytes, pattern: str) -> list[int]:
     if is_placeholder(pattern):
         return []
-    return [m.start() for m in pattern_to_regex(pattern).finditer(data)]
+    return [match.start() for match in pattern_to_regex(pattern).finditer(data)]
 
 
 def find_e8_targets(data: bytes, offset: int, size: int) -> list[int]:
-    """every relative call in the function, resolved to a file offset."""
+    # every relative call in the function, resolved to a file offset.
     chunk = data[offset: offset + size]
     targets = []
     for i in range(len(chunk) - 4):
@@ -113,7 +112,7 @@ def resolve_chain(
     variant: str,
     opt_level: str,
 ) -> dict[str, PanicFunction]:
-    chain = [n for n in chain_order if n in patterns]
+    chain = [chain_name for chain_name in chain_order if chain_name in patterns]
     if not chain:
         return {}
 
@@ -129,14 +128,14 @@ def resolve_chain(
             offsets[name] = hits[0]
             continue
 
-        prev_name   = chain[i - 1]
-        prev_offset = offsets.get(prev_name)
-        prev_spec   = patterns[prev_name]
-        call_method = prev_spec.get('call_method')
+        previous_name   = chain[i - 1]
+        previous_offset = offsets.get(previous_name)
+        previous_spec   = patterns[previous_name]
+        call_method = previous_spec.get('call_method')
 
         # prefer following the call out of the previous function
-        if call_method == 'call_e8' and prev_offset is not None:
-            targets = get_targets(data, prev_offset, prev_spec['size'], call_method)
+        if call_method == 'call_e8' and previous_offset is not None:
+            targets = get_targets(data, previous_offset, previous_spec['size'], call_method)
             if targets:
                 offsets[name] = targets[-1]
                 continue
@@ -157,7 +156,7 @@ def resolve_chain(
     return {
         name: PanicFunction(
             name=name,
-            addr=offset,
+            address=offset,
             size=patterns[name]['size'],
             variant=variant,
             opt_level=opt_level,
@@ -172,8 +171,8 @@ def verify_chain(
     patterns: dict,
     chain_order: list[str],
 ) -> tuple[bool, list[str]]:
-    """check that each present function actually calls the next one."""
-    present = [n for n in chain_order if n in functions]
+    # check that each present function actually calls the next one.
+    present = [name for name in chain_order if name in functions]
     errors  = []
 
     for i in range(len(present) - 1):
@@ -184,12 +183,12 @@ def verify_chain(
         method = patterns[caller_name].get('call_method')
         if method == 'call_ff15':
             continue  # got is zero on disk, so there is nothing to check
-        targets = get_targets(data, caller.addr, caller.size, method)
-        if callee.addr not in targets:
+        targets = get_targets(data, caller.address, caller.size, method)
+        if callee.address not in targets:
             errors.append(
-                f"{caller_name}@{hex(caller.addr)} does not call "
-                f"{callee_name}@{hex(callee.addr)} "
-                f"(found: {[hex(t) for t in targets]})"
+                f"{caller_name}@{hex(caller.address)} does not call "
+                f"{callee_name}@{hex(callee.address)} "
+                f"(found: {[hex(target) for target in targets]})"
             )
 
     return len(errors) == 0, errors
@@ -201,33 +200,32 @@ class PanicLocator:
         self.all_patterns = json.loads(Path(patterns_path).read_text())
 
     def detect_opt_level(self, variant: str, chain_order: list) -> OptDetectionResult:
-        """work out which opt level this binary was built at.
-
-        only the anchor counts towards the intersection: shared functions like
-        panic_fmt_helper2 appear at several levels and would widen it to the
-        point of saying nothing.
-        """
+        # work out which opt level this binary was built at.
+        #
+        # only the anchor counts towards the intersection: shared functions like
+        # panic_fmt_helper2 appear at several levels and would widen it to the
+        # point of saying nothing.
         variant_patterns = self.all_patterns.get(variant, {})
         anchor = chain_order[0]
-        func_levels: dict[str, set[str]] = {}
+        function_levels: dict[str, set[str]] = {}
 
         for opt_level, funcs in variant_patterns.items():
-            for func_name, spec in funcs.items():
+            for function_name, spec in funcs.items():
                 pattern = spec.get('pattern', '')
                 if is_placeholder(pattern):
                     continue
                 if find_pattern(self.data, pattern):
-                    func_levels.setdefault(func_name, set()).add(opt_level)
+                    function_levels.setdefault(function_name, set()).add(opt_level)
 
-        if not func_levels:
+        if not function_levels:
             return OptDetectionResult({}, set(), set())
 
-        anchor_levels = func_levels.get(anchor, set())
+        anchor_levels = function_levels.get(anchor, set())
         if not anchor_levels:
-            return OptDetectionResult(func_levels, set(), set().union(*func_levels.values()))
+            return OptDetectionResult(function_levels, set(), set().union(*function_levels.values()))
 
-        union: set[str] = set().union(*func_levels.values())
-        return OptDetectionResult(func_levels, anchor_levels, union)
+        union: set[str] = set().union(*function_levels.values())
+        return OptDetectionResult(function_levels, anchor_levels, union)
 
     def locate(self) -> list[PanicChain]:
         chains = []
@@ -236,12 +234,12 @@ class PanicLocator:
             print(f"[OPT DETECTION - {variant}]")
             detected = self.detect_opt_level(variant, chain_order)
 
-            if not detected.func_levels:
+            if not detected.function_levels:
                 print(f"  No patterns matched.\n")
                 continue
 
-            for func_name, levels in sorted(detected.func_levels.items()):
-                print(f"  {func_name:<30} matched in: {', '.join(sorted(levels))}")
+            for function_name, levels in sorted(detected.function_levels.items()):
+                print(f"  {function_name:<30} matched in: {', '.join(sorted(levels))}")
 
             if not detected.intersection:
                 print(f"  [FAIL] Anchor not matched.\n")
@@ -290,11 +288,11 @@ def main():
     for chain in chains:
         status = "OK" if chain.chain_valid else "FAIL"
         print(f"[CHAIN] {chain.opt_level} / {chain.variant}  [{status}]")
-        for name, panic_func in chain.functions.items():
-            print(f"  {name:<30} @ {hex(panic_func.addr)}  (size: {panic_func.size})")
+        for name, panic_function in chain.functions.items():
+            print(f"  {name:<30} @ {hex(panic_function.address)}  (size: {panic_function.size})")
         if not chain.chain_valid:
-            for err in chain.chain_errors:
-                print(f"  [!] {err}")
+            for error in chain.chain_errors:
+                print(f"  [!] {error}")
         print()
 
 if __name__ == '__main__':

@@ -29,102 +29,102 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dat
 from find_checks import (get_load_segments, get_exec_sections,  # noqa: E402
                          get_exec_segments, find_real_access)
 
-CS = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-JCC_WINDOW = 4  # instructions after the cmp in which the conditional jump must sit
+DISASSEMBLER = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+CONDITIONAL_JUMP_WINDOW = 4  # instructions after the cmp in which the conditional jump must sit
 
 
-def va_to_offset(va, load_segs):
-    for off, vaddr, filesz, _ in load_segs:
-        if vaddr <= va < vaddr + filesz:
-            return off + (va - vaddr)
+def va_to_offset(va, load_segments):
+    for segment_offset, segment_va, segment_size, _ in load_segments:
+        if segment_va <= va < segment_va + segment_size:
+            return segment_offset + (va - segment_va)
     return None
 
 
-def offset_to_va(offset, load_segs):
-    for off, vaddr, filesz, _ in load_segs:
-        if off <= offset < off + filesz:
-            return vaddr + (offset - off)
+def offset_to_va(offset, load_segments):
+    for segment_offset, segment_va, segment_size, _ in load_segments:
+        if segment_offset <= offset < segment_offset + segment_size:
+            return segment_va + (offset - segment_offset)
     return None
 
 
-def first_jcc(data, cmp_offset):
-    """(cmp mnemonic, file offset of the first conditional jump after it)."""
-    insns = list(CS.disasm(data[cmp_offset:cmp_offset + 64], cmp_offset))
-    if not insns:
+def first_conditional_jump(data, cmp_offset):
+    # (cmp mnemonic, file offset of the first conditional jump after it).
+    instructions = list(DISASSEMBLER.disasm(data[cmp_offset:cmp_offset + 64], cmp_offset))
+    if not instructions:
         return None, None
-    mnem = insns[0].mnemonic
-    for insn in insns[1:1 + JCC_WINDOW]:
-        if insn.mnemonic.startswith('j') and insn.mnemonic != 'jmp':
-            return mnem, insn.address
-    return mnem, None
+    mnemonic = instructions[0].mnemonic
+    for instruction in instructions[1:1 + CONDITIONAL_JUMP_WINDOW]:
+        if instruction.mnemonic.startswith('j') and instruction.mnemonic != 'jmp':
+            return mnemonic, instruction.address
+    return mnemonic, None
 
 
 def main():
     if len(sys.argv) != 4:
         print(__doc__)
         sys.exit(1)
-    csv_path, bin_base, out_dir = sys.argv[1:]
+    csv_path, binaries_dir, out_dir = sys.argv[1:]
 
     checks = {}
-    with open(csv_path, newline='') as f:
-        for row in csv.DictReader(f):
-            key = (row['crate'], row['opt'], row['binary'], row['cmp_va'].lower())
-            checks.setdefault(key, None)
+    with open(csv_path, newline='') as handle:
+        for csv_row in csv.DictReader(handle):
+            check_key = (csv_row['crate'], csv_row['opt'], csv_row['binary'], csv_row['cmp_va'].lower())
+            checks.setdefault(check_key, None)
 
     binaries = {}
-    rows = defaultdict(list)
+    rows_per_crate = defaultdict(list)
     skipped = []
     for crate, opt, binary, cmp_va in sorted(checks):
-        path = os.path.join(bin_base, crate, opt, binary)
-        if path not in binaries:
-            if not os.path.isfile(path):
-                binaries[path] = None
+        binary_path = os.path.join(binaries_dir, crate, opt, binary)
+        if binary_path not in binaries:
+            if not os.path.isfile(binary_path):
+                binaries[binary_path] = None
             else:
-                data = open(path, 'rb').read()
-                load = get_load_segments(data)
-                execs = get_exec_sections(data) or get_exec_segments(load)
-                binaries[path] = (data, load, execs)
-        if binaries[path] is None:
-            skipped.append((crate, opt, binary, cmp_va, f'binary not found: {path}'))
+                data = open(binary_path, 'rb').read()
+                load_segments = get_load_segments(data)
+                exec_segments = get_exec_sections(data) or get_exec_segments(load_segments)
+                binaries[binary_path] = (data, load_segments, exec_segments)
+        if binaries[binary_path] is None:
+            skipped.append((crate, opt, binary, cmp_va, f'binary not found: {binary_path}'))
             continue
-        data, load, execs = binaries[path]
+        data, load_segments, exec_segments = binaries[binary_path]
 
-        cmp_off = va_to_offset(int(cmp_va, 16), load)
-        if cmp_off is None:
+        cmp_offset = va_to_offset(int(cmp_va, 16), load_segments)
+        if cmp_offset is None:
             skipped.append((crate, opt, binary, cmp_va, 'cmp_va outside every load segment'))
             continue
-        mnem, jcc_off = first_jcc(data, cmp_off)
-        if mnem not in ('cmp', 'test'):
+        mnemonic, jump_offset = first_conditional_jump(data, cmp_offset)
+        if mnemonic not in ('cmp', 'test'):
             skipped.append((crate, opt, binary, cmp_va,
-                            f"instruction at cmp_va is '{mnem}', not cmp/test (wrong build?)"))
+                            f"instruction at cmp_va is '{mnemonic}', not cmp/test (wrong build?)"))
             continue
-        if jcc_off is None:
+        if jump_offset is None:
             skipped.append((crate, opt, binary, cmp_va,
-                            f'no conditional jump within {JCC_WINDOW} instructions'))
+                            f'no conditional jump within {CONDITIONAL_JUMP_WINDOW} instructions'))
             continue
-        acc_off = find_real_access(data, execs, cmp_off, jcc_off)
-        acc_va = offset_to_va(acc_off, load) if acc_off is not None else None
-        if acc_va is None:
+        access_offset = find_real_access(data, exec_segments, cmp_offset, jump_offset)
+        access_va = offset_to_va(access_offset, load_segments) if access_offset is not None else None
+        if access_va is None:
             skipped.append((crate, opt, binary, cmp_va, 'no access found for the checked register'))
             continue
-        rows[crate].append((crate, cmp_va, hex(acc_va), opt, '-', binary))
+        rows_per_crate[crate].append((crate, cmp_va, hex(access_va), opt, '-', binary))
 
     os.makedirs(out_dir, exist_ok=True)
-    for crate, crate_rows in rows.items():
-        with open(os.path.join(out_dir, f'{crate}.tsv'), 'w') as f:
-            f.write('binary\tcmp_va\taccess_va\topt_level\tbinary_arg\tbinary_file\n')
-            for r in crate_rows:
-                f.write('\t'.join(r) + '\n')
-    with open(os.path.join(out_dir, 'skipped.tsv'), 'w') as f:
-        f.write('crate\topt\tbinary\tcmp_va\treason\n')
-        for s in skipped:
-            f.write('\t'.join(s) + '\n')
+    for crate, crate_rows in rows_per_crate.items():
+        with open(os.path.join(out_dir, f'{crate}.tsv'), 'w') as handle:
+            handle.write('binary\tcmp_va\taccess_va\topt_level\tbinary_arg\tbinary_file\n')
+            for table_row in crate_rows:
+                handle.write('\t'.join(table_row) + '\n')
+    with open(os.path.join(out_dir, 'skipped.tsv'), 'w') as handle:
+        handle.write('crate\topt\tbinary\tcmp_va\treason\n')
+        for skipped_check in skipped:
+            handle.write('\t'.join(skipped_check) + '\n')
 
-    done = sum(len(r) for r in rows.values())
-    print(f'{len(checks)} checks: {done} converted into {len(rows)} tables, '
+    converted = sum(len(table_row) for table_row in rows_per_crate.values())
+    print(f'{len(checks)} checks: {converted} converted into {len(rows_per_crate)} tables, '
           f'{len(skipped)} skipped (see skipped.tsv)')
-    for s in skipped[:10]:
-        print('  skipped:', ' '.join(s))
+    for skipped_check in skipped[:10]:
+        print('  skipped:', ' '.join(skipped_check))
     print(f'tables in {out_dir}/')
 
 

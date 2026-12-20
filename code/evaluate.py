@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""
-evaluate.py - expected verdict per variant, checked against what came out.
-
-    python3 evaluate.py <binary_name> [--results-dir DIR] [--opt-level LEVEL]
-"""
+# evaluate.py - expected verdict per variant, checked against what came out.
+#
+#     python3 evaluate.py <binary_name> [--results-dir DIR] [--opt-level LEVEL]
 
 import json, sys, glob, os, argparse
 from pathlib import Path
@@ -31,7 +29,7 @@ KNOWN_LIMITATIONS = {
 
 def find_results(binary_name: str, results_dir: str,
                  opt_level: str = None) -> dict:
-    """Returns {(label, opt_level): {variant: verdict}}"""
+    # returns {(label, opt_level): {variant: verdict}}
     if opt_level:
         pattern = os.path.join(results_dir, f'{binary_name}_0x*',
                                opt_level, '*.json')
@@ -40,13 +38,13 @@ def find_results(binary_name: str, results_dir: str,
 
     results = {}
     for path in sorted(glob.glob(pattern)):
-        fname = Path(path).stem
+        file_name = Path(path).stem
         opt   = Path(path).parent.name
         variant = None
-        for v in sorted(VARIANTS, key=len, reverse=True):
-            if fname.endswith('_' + v):
-                variant = v
-                label   = fname[len(binary_name)+1:-len(v)-1]
+        for variant_name in sorted(VARIANTS, key=len, reverse=True):
+            if file_name.endswith('_' + variant_name):
+                variant = variant_name
+                label   = file_name[len(binary_name)+1:-len(variant_name)-1]
                 break
         if variant is None:
             continue
@@ -75,30 +73,30 @@ def main():
         print(f"No results found for '{args.binary_name}' in {args.results_dir}")
         sys.exit(1)
 
-    opt_levels = sorted(set(k[1] for k in results))
+    opt_levels = sorted(set(result_key[1] for result_key in results))
     show_opt   = len(opt_levels) > 1 or args.opt_level is None
 
     rows = []
     for (label, opt) in sorted(results.keys()):
         variants = results[(label, opt)]
         for variant in VARIANTS:
-            exp = EXPECTED[variant]
+            expected = EXPECTED[variant]
             if variant not in variants:
                 if variant in KNOWN_LIMITATIONS:
-                    rows.append((label, opt, variant, 'SKIP', exp, '~',
+                    rows.append((label, opt, variant, 'SKIP', expected, '~',
                                  KNOWN_LIMITATIONS[variant]))
                 else:
-                    rows.append((label, opt, variant, 'MISSING', exp, '?',
+                    rows.append((label, opt, variant, 'MISSING', expected, '?',
                                  'no JSON produced'))
                 continue
             actual = variants[variant]
-            if actual == exp:
+            if actual == expected:
                 ok = 'Y'; note = ''
             elif variant in KNOWN_LIMITATIONS and actual == 'VALID':
                 ok = '~'; note = KNOWN_LIMITATIONS[variant]
             else:
                 ok = 'N'; note = ''
-            rows.append((label, opt, variant, actual, exp, ok, note))
+            rows.append((label, opt, variant, actual, expected, ok, note))
 
     print(f"\nResults for: {args.binary_name}"
           + (f" [{args.opt_level}]" if args.opt_level else ""))
@@ -107,21 +105,21 @@ def main():
         print(f"{'Label':<22} {'Opt':<13} {'Variant':<15} {'Got':<22} "
               f"{'Expected':<22} {'OK':<4} Note")
         print('-' * 120)
-        for label, opt, variant, actual, exp, ok, *note in rows:
+        for label, opt, variant, actual, expected, ok, *note in rows:
             print(f"{label:<22} {opt:<13} {variant:<15} {actual:<22} "
-                  f"{exp:<22} {ok:<4} {note[0] if note else ''}")
+                  f"{expected:<22} {ok:<4} {note[0] if note else ''}")
     else:
         print(f"{'Label':<22} {'Variant':<15} {'Got':<25} "
               f"{'Expected':<25} {'OK':<4} Note")
         print('-' * 115)
-        for label, opt, variant, actual, exp, ok, *note in rows:
+        for label, opt, variant, actual, expected, ok, *note in rows:
             print(f"{label:<22} {variant:<15} {actual:<25} "
-                  f"{exp:<25} {ok:<4} {note[0] if note else ''}")
+                  f"{expected:<25} {ok:<4} {note[0] if note else ''}")
 
-    correct = sum(1 for r in rows if r[5] == 'Y')
-    skipped = sum(1 for r in rows if r[5] == '~')
-    wrong   = sum(1 for r in rows if r[5] == 'N')
-    missing = sum(1 for r in rows if r[5] == '?')
+    correct = sum(1 for row in rows if row[5] == 'Y')
+    skipped = sum(1 for row in rows if row[5] == '~')
+    wrong   = sum(1 for row in rows if row[5] == 'N')
+    missing = sum(1 for row in rows if row[5] == '?')
     total   = len(rows)
     print(f"\n{correct}/{total} correct  |  {skipped} known limitations  "
           f"|  {wrong} wrong  |  {missing} missing")

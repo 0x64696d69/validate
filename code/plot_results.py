@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""
-plot_results.py - the figures, built straight from a results directory.
-
-    python3 plot_results.py [--out-dir DIR] [--results-dir DIR]
-"""
+# plot_results.py - the figures, built straight from a results directory.
+#
+#     python3 plot_results.py [--out-dir DIR] [--results-dir DIR]
 
 import sys
 import re
@@ -63,13 +61,13 @@ def load_from_results_dir(results_dir: str) -> list[dict]:
     for path in sorted(glob.glob(os.path.join(results_dir, '*', '*', '*.json'))):
         parts = Path(path).parts
         opt_level = parts[-2]
-        fname = Path(path).stem
+        file_name = Path(path).stem
 
         variant = None
-        for v in sorted(VARIANTS, key=len, reverse=True):
-            if fname.endswith('_' + v):
-                variant = v
-                label_full = fname[:-(len(v)+1)]
+        for variant_name in sorted(VARIANTS, key=len, reverse=True):
+            if file_name.endswith('_' + variant_name):
+                variant = variant_name
+                label_full = file_name[:-(len(variant_name)+1)]
                 break
         if variant is None:
             continue
@@ -77,10 +75,10 @@ def load_from_results_dir(results_dir: str) -> list[dict]:
         # labels are '<binary>_<cmp_va>', so anchor on the trailing _0x... rather
         # than splitting on the first underscore: 'toy0_advanced_0x16d7f' would
         # otherwise split into binary='toy0', label='advanced_0x16d7f'.
-        m = re.search(r'_(0x[0-9a-fA-F]+)$', label_full)
-        if m:
-            label  = m.group(1)
-            binary = label_full[:m.start()]
+        match = re.search(r'_(0x[0-9a-fA-F]+)$', label_full)
+        if match:
+            label  = match.group(1)
+            binary = label_full[:match.start()]
         else:
             binary = label_full.split('_')[0]
             label  = '_'.join(label_full.split('_')[1:]) if '_' in label_full else label_full
@@ -95,8 +93,8 @@ def load_from_results_dir(results_dir: str) -> list[dict]:
         if actual in ('SKIP', 'ERROR'):
             continue
 
-        exp = EXPECTED.get(variant, '?')
-        if actual == exp:
+        expected = EXPECTED.get(variant, '?')
+        if actual == expected:
             ok = 'Y'
         elif variant in ('wrong_mult', 'wrong_bound') and actual == 'VALID':
             ok = '~'
@@ -109,7 +107,7 @@ def load_from_results_dir(results_dir: str) -> list[dict]:
             'opt':     opt_level,
             'variant': variant,
             'got':     actual,
-            'expected':exp,
+            'expected':expected,
             'ok':      ok,
             'note':    '',
         })
@@ -119,58 +117,58 @@ def load_from_results_dir(results_dir: str) -> list[dict]:
 # fig1: detection coverage per tamper category, 100% stacked bars
 
 def plot_detection_coverage(rows: list[dict], out_dir: Path):
-    tampered = [r for r in rows if r['variant'] != 'unmodified']
+    tampered = [row for row in rows if row['variant'] != 'unmodified']
     by_expected = defaultdict(list)
-    for r in tampered:
-        by_expected[r['expected']].append(r['ok'])
+    for row in tampered:
+        by_expected[row['expected']].append(row['ok'])
 
-    categories = [v for v in VERDICTS if v in by_expected and v != 'VALID']
+    categories = [verdict for verdict in VERDICTS if verdict in by_expected and verdict != 'VALID']
     if not categories:
         print("[SKIP] fig1"); return
 
-    correct    = np.array([by_expected[v].count('Y') for v in categories], dtype=float)
-    limitation = np.array([by_expected[v].count('~') for v in categories], dtype=float)
-    wrong      = np.array([by_expected[v].count('N') for v in categories], dtype=float)
+    correct    = np.array([by_expected[verdict].count('Y') for verdict in categories], dtype=float)
+    limitation = np.array([by_expected[verdict].count('~') for verdict in categories], dtype=float)
+    wrong      = np.array([by_expected[verdict].count('N') for verdict in categories], dtype=float)
     totals     = np.maximum(correct + limitation + wrong, 1)
 
-    cp = correct    / totals * 100
-    lp = limitation / totals * 100
-    wp = wrong      / totals * 100
+    correct_percent = correct    / totals * 100
+    limitation_percent = limitation / totals * 100
+    wrong_percent = wrong      / totals * 100
 
-    # Sort by detection rate
-    order = np.argsort(-(cp + lp))
+    # sort by detection rate
+    order = np.argsort(-(correct_percent + limitation_percent))
     categories = [categories[i] for i in order]
     correct, limitation, wrong = correct[order], limitation[order], wrong[order]
-    cp, lp, wp = cp[order], lp[order], wp[order]
+    correct_percent, limitation_percent, wrong_percent = correct_percent[order], limitation_percent[order], wrong_percent[order]
     totals = totals[order]
 
-    y = np.arange(len(categories))
-    fig, ax = plt.subplots(figsize=(11, 5))
+    y_positions = np.arange(len(categories))
+    figure, axes = plt.subplots(figsize=(11, 5))
 
-    ax.barh(y, cp,           color='#2ecc71', label='Detected',          height=0.55)
-    ax.barh(y, lp,           color='#f39c12', label='Known limitation',   height=0.55, left=cp)
-    ax.barh(y, wp,           color='#e74c3c', label='Missed',             height=0.55, left=cp+lp)
+    axes.barh(y_positions, correct_percent,           color='#2ecc71', label='Detected',          height=0.55)
+    axes.barh(y_positions, limitation_percent,           color='#f39c12', label='Known limitation',   height=0.55, left=correct_percent)
+    axes.barh(y_positions, wrong_percent,           color='#e74c3c', label='Missed',             height=0.55, left=correct_percent+limitation_percent)
 
     for i in range(len(categories)):
-        if cp[i] > 8:
-            ax.text(cp[i]/2, i, f'{cp[i]:.0f}%\n({int(correct[i])})',
+        if correct_percent[i] > 8:
+            axes.text(correct_percent[i]/2, i, f'{correct_percent[i]:.0f}%\n({int(correct[i])})',
                     ha='center', va='center', fontsize=8, color='white', fontweight='bold')
-        if lp[i] > 8:
-            ax.text(cp[i] + lp[i]/2, i, f'{lp[i]:.0f}%\n({int(limitation[i])})',
+        if limitation_percent[i] > 8:
+            axes.text(correct_percent[i] + limitation_percent[i]/2, i, f'{limitation_percent[i]:.0f}%\n({int(limitation[i])})',
                     ha='center', va='center', fontsize=8, color='white', fontweight='bold')
-        if wp[i] > 8:
-            ax.text(cp[i]+lp[i] + wp[i]/2, i, f'{wp[i]:.0f}%\n({int(wrong[i])})',
+        if wrong_percent[i] > 8:
+            axes.text(correct_percent[i]+limitation_percent[i] + wrong_percent[i]/2, i, f'{wrong_percent[i]:.0f}%\n({int(wrong[i])})',
                     ha='center', va='center', fontsize=8, color='white', fontweight='bold')
-        ax.text(101, i, f'n={int(totals[i])}', va='center', fontsize=8, color='#555')
+        axes.text(101, i, f'n={int(totals[i])}', va='center', fontsize=8, color='#555')
 
-    ax.set_yticks(y)
-    ax.set_yticklabels([c.replace('_', ' ') for c in categories])
-    ax.set_xlabel('Percentage of cases (%)')
-    ax.set_xlim(0, 115)
-    ax.set_title('Detection Coverage by Tamper Category (sorted by detection rate)')
-    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f'{int(v)}%'))
-    ax.axvline(100, color='#ccc', linewidth=0.8, linestyle='--')
-    ax.legend(loc='lower right')
+    axes.set_yticks(y_positions)
+    axes.set_yticklabels([category.replace('_', ' ') for category in categories])
+    axes.set_xlabel('Percentage of cases (%)')
+    axes.set_xlim(0, 115)
+    axes.set_title('Detection Coverage by Tamper Category (sorted by detection rate)')
+    axes.xaxis.set_major_formatter(plt.FuncFormatter(lambda verdict, _: f'{int(verdict)}%'))
+    axes.axvline(100, color='#ccc', linewidth=0.8, linestyle='--')
+    axes.legend(loc='lower right')
     plt.tight_layout()
     out = out_dir / 'fig1_detection_coverage.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)
@@ -183,15 +181,15 @@ def plot_detection_coverage(rows: list[dict], out_dir: Path):
 def plot_heatmap(rows: list[dict], out_dir: Path):
     row_keys = []
     seen = set()
-    for r in rows:
-        key = (r['binary'], r['label'], r['opt'])
+    for row in rows:
+        key = (row['binary'], row['label'], row['opt'])
         if key not in seen:
             seen.add(key)
             row_keys.append(key)
 
-    col_keys   = VARIANTS
-    status_map = {(r['binary'], r['label'], r['opt'], r['variant']): r['ok'] for r in rows}
-    n_rows, n_cols = len(row_keys), len(col_keys)
+    column_keys   = VARIANTS
+    status_map = {(row['binary'], row['label'], row['opt'], row['variant']): row['ok'] for row in rows}
+    row_count, column_count = len(row_keys), len(column_keys)
 
     COLOR_MAP = {
         'Y': np.array([46,  204, 113]) / 255,
@@ -202,37 +200,37 @@ def plot_heatmap(rows: list[dict], out_dir: Path):
     }
     TEXT_COLOR = {'Y': 'white', '~': 'white', 'N': 'white', '?': '#666', '-': '#aaa'}
 
-    img = np.ones((n_rows, n_cols, 3))
-    for i, rkey in enumerate(row_keys):
-        for j, variant in enumerate(col_keys):
-            ok = status_map.get((*rkey, variant), '-')
-            img[i, j] = COLOR_MAP.get(ok, COLOR_MAP['-'])
+    image = np.ones((row_count, column_count, 3))
+    for i, result_key in enumerate(row_keys):
+        for j, variant in enumerate(column_keys):
+            ok = status_map.get((*result_key, variant), '-')
+            image[i, j] = COLOR_MAP.get(ok, COLOR_MAP['-'])
 
-    fig, ax = plt.subplots(figsize=(16, max(4, n_rows * 0.42 + 2)))
-    ax.imshow(img, aspect='auto', interpolation='nearest')
+    figure, axes = plt.subplots(figsize=(16, max(4, row_count * 0.42 + 2)))
+    axes.imshow(image, aspect='auto', interpolation='nearest')
 
-    for i, rkey in enumerate(row_keys):
-        for j, variant in enumerate(col_keys):
-            ok = status_map.get((*rkey, variant), '-')
+    for i, result_key in enumerate(row_keys):
+        for j, variant in enumerate(column_keys):
+            ok = status_map.get((*result_key, variant), '-')
             if ok != '-':
-                ax.text(j, i, ok, ha='center', va='center',
+                axes.text(j, i, ok, ha='center', va='center',
                         fontsize=9, color=TEXT_COLOR.get(ok, 'black'), fontweight='bold')
 
-    ax.set_xticks(range(n_cols))
-    ax.set_xticklabels([v.replace('_', '\n') for v in col_keys], fontsize=8)
-    ax.set_yticks(range(n_rows))
-    ax.set_yticklabels([f"{b}/{l}/{o}" for b, l, o in row_keys], fontsize=7)
-    ax.set_title('Detection Heatmap: All Checks x Variants x Opt Levels', pad=12)
+    axes.set_xticks(range(column_count))
+    axes.set_xticklabels([variant_name.replace('_', '\n') for variant_name in column_keys], fontsize=8)
+    axes.set_yticks(range(row_count))
+    axes.set_yticklabels([f"{binary}/{label}/{opt}" for binary, label, opt in row_keys], fontsize=7)
+    axes.set_title('Detection Heatmap: All Checks x Variants x Opt Levels', pad=12)
 
-    ax.set_xticks(np.arange(-0.5, n_cols, 1), minor=True)
-    ax.set_yticks(np.arange(-0.5, n_rows, 1), minor=True)
-    ax.grid(which='minor', color='white', linewidth=1.5)
-    ax.tick_params(which='minor', bottom=False, left=False)
-    ax.grid(False)
+    axes.set_xticks(np.arange(-0.5, column_count, 1), minor=True)
+    axes.set_yticks(np.arange(-0.5, row_count, 1), minor=True)
+    axes.grid(which='minor', color='white', linewidth=1.5)
+    axes.tick_params(which='minor', bottom=False, left=False)
+    axes.grid(False)
 
-    patches = [mpatches.Patch(color=COLOR_MAP[k], label=l) for k, l in [
+    patches = [mpatches.Patch(color=COLOR_MAP[outcome_key], label=label) for outcome_key, label in [
         ('Y','Detected'), ('~','Known limitation'), ('N','Missed'), ('-','Not produced')]]
-    ax.legend(handles=patches, bbox_to_anchor=(1.01, 1), loc='upper left', fontsize=9)
+    axes.legend(handles=patches, bbox_to_anchor=(1.01, 1), loc='upper left', fontsize=9)
 
     plt.tight_layout()
     out = out_dir / 'fig2_heatmap.jpg'
@@ -244,38 +242,38 @@ def plot_heatmap(rows: list[dict], out_dir: Path):
 # fig3: which verdict each tampered variant produced
 
 def plot_axis_contribution(rows: list[dict], out_dir: Path):
-    tampered = [r for r in rows if r['variant'] != 'unmodified']
+    tampered = [row for row in rows if row['variant'] != 'unmodified']
     variant_verdicts = defaultdict(Counter)
-    for r in tampered:
-        variant_verdicts[r['variant']][r['got']] += 1
+    for row in tampered:
+        variant_verdicts[row['variant']][row['got']] += 1
 
-    variants = [v for v in VARIANTS if v != 'unmodified' and v in variant_verdicts]
-    verdict_list = [v for v in VERDICTS if any(
-        variant_verdicts[var].get(v, 0) > 0 for var in variants)]
+    variants = [variant_name for variant_name in VARIANTS if variant_name != 'unmodified' and variant_name in variant_verdicts]
+    verdict_list = [variant_name for variant_name in VERDICTS if any(
+        variant_verdicts[var].get(variant_name, 0) > 0 for var in variants)]
 
-    fig, ax = plt.subplots(figsize=(13, 6))
-    x = np.arange(len(variants))
+    figure, axes = plt.subplots(figsize=(13, 6))
+    x_positions = np.arange(len(variants))
     bottoms = np.zeros(len(variants))
 
     for verdict in verdict_list:
         counts = np.array([variant_verdicts[var].get(verdict, 0) for var in variants])
-        bars   = ax.bar(x, counts, bottom=bottoms,
+        bars   = axes.bar(x_positions, counts, bottom=bottoms,
                         color=VERDICT_COLORS.get(verdict, '#95a5a6'),
                         label=verdict.replace('_', ' '), width=0.6)
         for bar, count in zip(bars, counts):
             if count > 0:
-                ax.text(bar.get_x() + bar.get_width()/2,
+                axes.text(bar.get_x() + bar.get_width()/2,
                         bar.get_y() + bar.get_height()/2,
                         str(int(count)), ha='center', va='center',
                         fontsize=7.5, color='white', fontweight='bold')
         bottoms += counts
 
-    ax.set_xticks(x)
-    ax.set_xticklabels([v.replace('_', '\n') for v in variants], fontsize=8)
-    ax.set_ylabel('Count')
-    ax.set_title('Verdict Distribution per Tamper Variant')
-    ax.legend(bbox_to_anchor=(1.01, 1), loc='upper left', fontsize=8)
-    ax.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
+    axes.set_xticks(x_positions)
+    axes.set_xticklabels([variant_name.replace('_', '\n') for variant_name in variants], fontsize=8)
+    axes.set_ylabel('Count')
+    axes.set_title('Verdict Distribution per Tamper Variant')
+    axes.legend(bbox_to_anchor=(1.01, 1), loc='upper left', fontsize=8)
+    axes.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
     plt.tight_layout()
     out = out_dir / 'fig3_verdict_distribution.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)
@@ -286,27 +284,27 @@ def plot_axis_contribution(rows: list[dict], out_dir: Path):
 # fig4: detected vs known limitation vs missed, across all variants
 
 def plot_limitations_breakdown(rows: list[dict], out_dir: Path):
-    tampered = [r for r in rows if r['variant'] != 'unmodified']
+    tampered = [row for row in rows if row['variant'] != 'unmodified']
     labels = ['Detected', 'Known limitation', 'Missed']
     keys   = ['Y', '~', 'N']
     colors = ['#2ecc71', '#f39c12', '#e74c3c']
-    counts = [sum(1 for r in tampered if r['ok'] == k) for k in keys]
+    counts = [sum(1 for row in tampered if row['ok'] == outcome_key) for outcome_key in keys]
     total  = sum(counts)
 
-    fig, ax = plt.subplots(figsize=(8, 3.5))
-    y    = np.arange(len(labels))
-    bars = ax.barh(y, counts, color=colors, height=0.5)
+    figure, axes = plt.subplots(figsize=(8, 3.5))
+    y_positions    = np.arange(len(labels))
+    bars = axes.barh(y_positions, counts, color=colors, height=0.5)
     for bar, count in zip(bars, counts):
-        pct = count / total * 100 if total else 0
-        ax.text(bar.get_width() + 0.3, bar.get_y() + bar.get_height()/2,
-                f'{count}  ({pct:.1f}%)', va='center', fontsize=10)
-    ax.set_yticks(y)
-    ax.set_yticklabels(labels)
-    ax.set_xlabel('Number of checks')
-    ax.set_title(f'Detection Outcome Breakdown  (n={total} tampered variants)')
-    ax.set_xlim(0, max(counts) * 1.3 + 1)
-    ax.spines['left'].set_visible(False)
-    ax.tick_params(left=False)
+        percent = count / total * 100 if total else 0
+        axes.text(bar.get_width() + 0.3, bar.get_y() + bar.get_height()/2,
+                f'{count}  ({percent:.1f}%)', va='center', fontsize=10)
+    axes.set_yticks(y_positions)
+    axes.set_yticklabels(labels)
+    axes.set_xlabel('Number of checks')
+    axes.set_title(f'Detection Outcome Breakdown  (n={total} tampered variants)')
+    axes.set_xlim(0, max(counts) * 1.3 + 1)
+    axes.spines['left'].set_visible(False)
+    axes.tick_params(left=False)
     plt.tight_layout()
     out = out_dir / 'fig4_outcome_breakdown.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)
@@ -320,46 +318,46 @@ def plot_stack_vs_heap(rows: list[dict], out_dir: Path):
     def is_heap(label: str) -> bool:
         return 'vector' in label.lower() or 'vec' in label.lower()
 
-    tampered   = [r for r in rows if r['variant'] != 'unmodified']
-    stack_rows = [r for r in tampered if not is_heap(r['label'])]
-    heap_rows  = [r for r in tampered if is_heap(r['label'])]
+    tampered   = [row for row in rows if row['variant'] != 'unmodified']
+    stack_rows = [row for row in tampered if not is_heap(row['label'])]
+    heap_rows  = [row for row in tampered if is_heap(row['label'])]
 
     if not heap_rows:
         print("[SKIP] fig5 - no heap checks found"); return
 
-    variants = [v for v in VARIANTS if v != 'unmodified']
+    variants = [variant_name for variant_name in VARIANTS if variant_name != 'unmodified']
 
     def detection_rate(subset, variant):
-        v_rows = [r for r in subset if r['variant'] == variant]
+        v_rows = [row for row in subset if row['variant'] == variant]
         if not v_rows:
             return None
-        detected = sum(1 for r in v_rows if r['ok'] in ('Y', '~'))
+        detected = sum(1 for row in v_rows if row['ok'] in ('Y', '~'))
         return detected / len(v_rows) * 100
 
-    x = np.arange(len(variants))
-    stack_rates = [detection_rate(stack_rows, v) for v in variants]
-    heap_rates  = [detection_rate(heap_rows,  v) for v in variants]
+    x_positions = np.arange(len(variants))
+    stack_rates = [detection_rate(stack_rows, variant_name) for variant_name in variants]
+    heap_rates  = [detection_rate(heap_rows,  variant_name) for variant_name in variants]
 
-    fig, ax = plt.subplots(figsize=(13, 5))
+    figure, axes = plt.subplots(figsize=(13, 5))
 
     def plot_series(rates, label, color, marker):
-        xs = [x[i] for i, r in enumerate(rates) if r is not None]
-        ys = [r     for r in rates               if r is not None]
-        ax.plot(xs, ys, color=color, marker=marker, markersize=8,
+        x_points = [x_positions[i] for i, rate in enumerate(rates) if rate is not None]
+        y_points = [rate     for rate in rates               if rate is not None]
+        axes.plot(x_points, y_points, color=color, marker=marker, markersize=8,
                 linewidth=2, label=label, zorder=3)
-        for xi, yi in zip(xs, ys):
-            ax.text(xi, yi + 3, f'{yi:.0f}%', ha='center', fontsize=8, color=color)
+        for x_point, y_point in zip(x_points, y_points):
+            axes.text(x_point, y_point + 3, f'{y_point:.0f}%', ha='center', fontsize=8, color=color)
 
     plot_series(stack_rates, 'Stack checks', '#2980b9', 'o')
     plot_series(heap_rates,  'Heap checks',  '#e67e22', 's')
-    ax.axhline(100, color='#27ae60', linewidth=1, linestyle='--', alpha=0.5,
+    axes.axhline(100, color='#27ae60', linewidth=1, linestyle='--', alpha=0.5,
                label='100% detection')
-    ax.set_xticks(x)
-    ax.set_xticklabels([v.replace('_', '\n') for v in variants], fontsize=8)
-    ax.set_ylabel('Detection rate (%)')
-    ax.set_ylim(-5, 120)
-    ax.set_title('Stack vs Heap: Detection Rate per Variant')
-    ax.legend(fontsize=9)
+    axes.set_xticks(x_positions)
+    axes.set_xticklabels([variant_name.replace('_', '\n') for variant_name in variants], fontsize=8)
+    axes.set_ylabel('Detection rate (%)')
+    axes.set_ylim(-5, 120)
+    axes.set_title('Stack vs Heap: Detection Rate per Variant')
+    axes.legend(fontsize=9)
     plt.tight_layout()
     out = out_dir / 'fig5_stack_vs_heap.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)
@@ -370,58 +368,58 @@ def plot_stack_vs_heap(rows: list[dict], out_dir: Path):
 # fig6: detection rate per optimization level
 
 def plot_opt_level_comparison(rows: list[dict], out_dir: Path):
-    opt_levels = sorted(set(r['opt'] for r in rows))
+    opt_levels = sorted(set(row['opt'] for row in rows))
     if len(opt_levels) < 2:
         print("[SKIP] fig6 - only one opt level"); return
 
-    tampered = [r for r in rows if r['variant'] != 'unmodified']
-    correct    = np.array([sum(1 for r in tampered if r['opt']==o and r['ok']=='Y') for o in opt_levels], dtype=float)
-    limitation = np.array([sum(1 for r in tampered if r['opt']==o and r['ok']=='~') for o in opt_levels], dtype=float)
-    wrong      = np.array([sum(1 for r in tampered if r['opt']==o and r['ok']=='N') for o in opt_levels], dtype=float)
+    tampered = [row for row in rows if row['variant'] != 'unmodified']
+    correct    = np.array([sum(1 for row in tampered if row['opt']==opt and row['ok']=='Y') for opt in opt_levels], dtype=float)
+    limitation = np.array([sum(1 for row in tampered if row['opt']==opt and row['ok']=='~') for opt in opt_levels], dtype=float)
+    wrong      = np.array([sum(1 for row in tampered if row['opt']==opt and row['ok']=='N') for opt in opt_levels], dtype=float)
     totals     = np.maximum(correct + limitation + wrong, 1)
 
-    cp = correct    / totals * 100
-    lp = limitation / totals * 100
-    wp = wrong      / totals * 100
+    correct_percent = correct    / totals * 100
+    limitation_percent = limitation / totals * 100
+    wrong_percent = wrong      / totals * 100
 
-    x   = np.arange(len(opt_levels))
-    fig, ax = plt.subplots(figsize=(9, 6))
+    x_positions   = np.arange(len(opt_levels))
+    figure, axes = plt.subplots(figsize=(9, 6))
 
-    ax.bar(x, cp,    color='#2ecc71', label='Detected',         width=0.5)
-    ax.bar(x, lp,    color='#f39c12', label='Known limitation',  width=0.5, bottom=cp)
-    ax.bar(x, wp,    color='#e74c3c', label='Missed',            width=0.5, bottom=cp+lp)
+    axes.bar(x_positions, correct_percent,    color='#2ecc71', label='Detected',         width=0.5)
+    axes.bar(x_positions, limitation_percent,    color='#f39c12', label='Known limitation',  width=0.5, bottom=correct_percent)
+    axes.bar(x_positions, wrong_percent,    color='#e74c3c', label='Missed',            width=0.5, bottom=correct_percent+limitation_percent)
 
     for i in range(len(opt_levels)):
-        # Labels inside each segment
-        if cp[i] > 5:
-            ax.text(x[i], cp[i]/2,
-                    f'{cp[i]:.1f}%\n({int(correct[i])})',
+        # labels inside each segment
+        if correct_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i]/2,
+                    f'{correct_percent[i]:.1f}%\n({int(correct[i])})',
                     ha='center', va='center', fontsize=9,
                     color='white', fontweight='bold')
-        if lp[i] > 5:
-            ax.text(x[i], cp[i] + lp[i]/2,
-                    f'{lp[i]:.1f}%\n({int(limitation[i])})',
+        if limitation_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i] + limitation_percent[i]/2,
+                    f'{limitation_percent[i]:.1f}%\n({int(limitation[i])})',
                     ha='center', va='center', fontsize=9,
                     color='white', fontweight='bold')
-        if wp[i] > 5:
-            ax.text(x[i], cp[i] + lp[i] + wp[i]/2,
-                    f'{wp[i]:.1f}%\n({int(wrong[i])})',
+        if wrong_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i] + limitation_percent[i] + wrong_percent[i]/2,
+                    f'{wrong_percent[i]:.1f}%\n({int(wrong[i])})',
                     ha='center', va='center', fontsize=9,
                     color='white', fontweight='bold')
-        # Overall detection rate + n above bar
-        det_rate = cp[i] + lp[i]
-        ax.text(x[i], 101.5,
-                f'{det_rate:.1f}% detected\nn={int(totals[i])}',
+        # overall detection rate + n above bar
+        detected_rate = correct_percent[i] + limitation_percent[i]
+        axes.text(x_positions[i], 101.5,
+                f'{detected_rate:.1f}% detected\nn={int(totals[i])}',
                 ha='center', va='bottom', fontsize=8.5, color='#333')
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(opt_levels, fontsize=11)
-    ax.set_ylabel('Percentage (%)')
-    ax.set_ylim(0, 118)
-    ax.set_title('Detection Rate by Optimization Level')
-    ax.legend(loc='lower right')
-    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f'{int(v)}%'))
-    ax.axhline(100, color='#ccc', linewidth=0.8, linestyle='--')
+    axes.set_xticks(x_positions)
+    axes.set_xticklabels(opt_levels, fontsize=11)
+    axes.set_ylabel('Percentage (%)')
+    axes.set_ylim(0, 118)
+    axes.set_title('Detection Rate by Optimization Level')
+    axes.legend(loc='lower right')
+    axes.yaxis.set_major_formatter(plt.FuncFormatter(lambda tick_value, _: f'{int(tick_value)}%'))
+    axes.axhline(100, color='#ccc', linewidth=0.8, linestyle='--')
     plt.tight_layout()
     out = out_dir / 'fig6_opt_level_comparison.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)
@@ -432,81 +430,79 @@ def plot_opt_level_comparison(rows: list[dict], out_dir: Path):
 # fig7: detection rate by binary type - toys, pocs, real-world tools
 
 def plot_success_by_binary_type(rows: list[dict], out_dir: Path):
-    """
-    toys are toy0..toy4 and toy-*; the real-world ones are sk, dust, fblog, runiq,
-    xsv and ssurl; everything else counts as a poc.
-    """
+    # toys are toy0..toy4 and toy-*; the real-world ones are sk, dust, fblog, runiq,
+    # xsv and ssurl; everything else counts as a poc.
     GITHUB_TOOLS = {'sk', 'dust', 'fblog', 'runiq', 'xsv', 'ssurl'}
     
     def categorize_binary(binary: str) -> str:
-        if any(binary.startswith(t) for t in ['toy0', 'toy1', 'toy2', 'toy3', 'toy4', 'toy-']):
+        if any(binary.startswith(prefix) for prefix in ['toy0', 'toy1', 'toy2', 'toy3', 'toy4', 'toy-']):
             return 'Toys'
         elif binary in GITHUB_TOOLS:
             return 'GitHub (Real-world)'
         else:
             return 'PoCs'
     
-    tampered = [r for r in rows if r['variant'] != 'unmodified']
+    tampered = [row for row in rows if row['variant'] != 'unmodified']
     
-    # Group by category
+    # group by category
     by_category = defaultdict(list)
-    for r in tampered:
-        cat = categorize_binary(r['binary'])
-        by_category[cat].append(r)
+    for row in tampered:
+        binary_category = categorize_binary(row['binary'])
+        by_category[binary_category].append(row)
     
     categories = ['Toys', 'PoCs', 'GitHub (Real-world)']
-    categories = [c for c in categories if c in by_category]
+    categories = [category for category in categories if category in by_category]
     
     if len(categories) < 2:
         print("[SKIP] fig7 - need multiple binary types"); return
     
-    correct    = np.array([sum(1 for r in by_category[c] if r['ok'] == 'Y') for c in categories], dtype=float)
-    limitation = np.array([sum(1 for r in by_category[c] if r['ok'] == '~') for c in categories], dtype=float)
-    wrong      = np.array([sum(1 for r in by_category[c] if r['ok'] == 'N') for c in categories], dtype=float)
+    correct    = np.array([sum(1 for row in by_category[category] if row['ok'] == 'Y') for category in categories], dtype=float)
+    limitation = np.array([sum(1 for row in by_category[category] if row['ok'] == '~') for category in categories], dtype=float)
+    wrong      = np.array([sum(1 for row in by_category[category] if row['ok'] == 'N') for category in categories], dtype=float)
     totals     = np.maximum(correct + limitation + wrong, 1)
     
-    cp = correct    / totals * 100
-    lp = limitation / totals * 100
-    wp = wrong      / totals * 100
+    correct_percent = correct    / totals * 100
+    limitation_percent = limitation / totals * 100
+    wrong_percent = wrong      / totals * 100
     
-    x   = np.arange(len(categories))
-    fig, ax = plt.subplots(figsize=(10, 6))
+    x_positions   = np.arange(len(categories))
+    figure, axes = plt.subplots(figsize=(10, 6))
     
-    ax.bar(x, cp,    color='#2ecc71', label='Detected',         width=0.5)
-    ax.bar(x, lp,    color='#f39c12', label='Known limitation',  width=0.5, bottom=cp)
-    ax.bar(x, wp,    color='#e74c3c', label='Missed',            width=0.5, bottom=cp+lp)
+    axes.bar(x_positions, correct_percent,    color='#2ecc71', label='Detected',         width=0.5)
+    axes.bar(x_positions, limitation_percent,    color='#f39c12', label='Known limitation',  width=0.5, bottom=correct_percent)
+    axes.bar(x_positions, wrong_percent,    color='#e74c3c', label='Missed',            width=0.5, bottom=correct_percent+limitation_percent)
     
     for i in range(len(categories)):
-        # Labels inside each segment
-        if cp[i] > 5:
-            ax.text(x[i], cp[i]/2,
-                    f'{cp[i]:.1f}%\n({int(correct[i])})',
+        # labels inside each segment
+        if correct_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i]/2,
+                    f'{correct_percent[i]:.1f}%\n({int(correct[i])})',
                     ha='center', va='center', fontsize=10,
                     color='white', fontweight='bold')
-        if lp[i] > 5:
-            ax.text(x[i], cp[i] + lp[i]/2,
-                    f'{lp[i]:.1f}%\n({int(limitation[i])})',
+        if limitation_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i] + limitation_percent[i]/2,
+                    f'{limitation_percent[i]:.1f}%\n({int(limitation[i])})',
                     ha='center', va='center', fontsize=10,
                     color='white', fontweight='bold')
-        if wp[i] > 5:
-            ax.text(x[i], cp[i] + lp[i] + wp[i]/2,
-                    f'{wp[i]:.1f}%\n({int(wrong[i])})',
+        if wrong_percent[i] > 5:
+            axes.text(x_positions[i], correct_percent[i] + limitation_percent[i] + wrong_percent[i]/2,
+                    f'{wrong_percent[i]:.1f}%\n({int(wrong[i])})',
                     ha='center', va='center', fontsize=10,
                     color='white', fontweight='bold')
-        # Overall detection rate + n above bar
-        det_rate = cp[i] + lp[i]
-        ax.text(x[i], 101.5,
-                f'{det_rate:.1f}%\nn={int(totals[i])}',
+        # overall detection rate + n above bar
+        detected_rate = correct_percent[i] + limitation_percent[i]
+        axes.text(x_positions[i], 101.5,
+                f'{detected_rate:.1f}%\nn={int(totals[i])}',
                 ha='center', va='bottom', fontsize=9, color='#333', fontweight='bold')
     
-    ax.set_xticks(x)
-    ax.set_xticklabels(categories, fontsize=12)
-    ax.set_ylabel('Percentage (%)', fontsize=11)
-    ax.set_ylim(0, 118)
-    ax.set_title('Detection Rate by Binary Type', fontsize=13, fontweight='bold')
-    ax.legend(loc='lower right', fontsize=10)
-    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f'{int(v)}%'))
-    ax.axhline(100, color='#ccc', linewidth=0.8, linestyle='--')
+    axes.set_xticks(x_positions)
+    axes.set_xticklabels(categories, fontsize=12)
+    axes.set_ylabel('Percentage (%)', fontsize=11)
+    axes.set_ylim(0, 118)
+    axes.set_title('Detection Rate by Binary Type', fontsize=13, fontweight='bold')
+    axes.legend(loc='lower right', fontsize=10)
+    axes.yaxis.set_major_formatter(plt.FuncFormatter(lambda tick_value, _: f'{int(tick_value)}%'))
+    axes.axhline(100, color='#ccc', linewidth=0.8, linestyle='--')
     plt.tight_layout()
     out = out_dir / 'fig7_success_by_binary_type.jpg'
     plt.savefig(out, bbox_inches='tight', dpi=300)

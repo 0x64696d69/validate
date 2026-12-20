@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
-"""
-collect_results.py - every run_pipeline.sh verdict in one CSV, one row per
-(check, variant), plus a summary.
-
-    python3 collect_results.py <results_dir> [--tables DIR] [--locator-csv FILE]
-                               [--out validate_results.csv]
-
---tables        the tables the run used, to fill in the binary file name
---locator-csv   the locator's list of tampered copies (crate, opt, binary,
-                variant, cmp_va, recovered): its rows are joined on (crate, opt,
-                cmp_va, variant), so each tampered copy gets the locator's
-                'recovered' next to the validator's verdict
-
-Columns: crate, opt, binary, cmp_va, variant, locator_variant, verdict, expected,
-correct, failing_axes, locator_recovered, detected_end_to_end.
-
-variant uses patcher.py's names; locator_variant the locator evaluation's
-(jmp = uncond_jmp, wrong_bound = wrong_bound_0x10, wronger_bound =
-wrong_bound_0x50). detected_end_to_end: the locator recovered the check and the
-validator gave the expected verdict.
-"""
+# collect_results.py - every run_pipeline.sh verdict in one CSV, one row per
+# (check, variant), plus a summary.
+#
+#     python3 collect_results.py <results_dir> [--tables DIR] [--locator-csv FILE]
+#                                [--out validate_results.csv]
+#
+# --tables        the tables the run used, to fill in the binary file name
+# --locator-csv   the locator's list of tampered copies (crate, opt, binary,
+#                 variant, cmp_va, recovered): its rows are joined on (crate, opt,
+#                 cmp_va, variant), so each tampered copy gets the locator's
+#                 'recovered' next to the validator's verdict
+#
+# columns: crate, opt, binary, cmp_va, variant, locator_variant, verdict, expected,
+# correct, failing_axes, locator_recovered, detected_end_to_end.
+#
+# variant uses patcher.py's names; locator_variant the locator evaluation's
+# (jmp = uncond_jmp, wrong_bound = wrong_bound_0x10, wronger_bound =
+# wrong_bound_0x50). detected_end_to_end: the locator recovered the check and the
+# validator gave the expected verdict.
 
 import argparse
 import csv
@@ -34,104 +32,104 @@ from evaluate_crates import EXPECTED  # noqa: E402
 
 TO_LOCATOR = {'jmp': 'uncond_jmp', 'wrong_bound': 'wrong_bound_0x10',
               'wronger_bound': 'wrong_bound_0x50'}
-FROM_LOCATOR = {v: k for k, v in TO_LOCATOR.items()}
+FROM_LOCATOR = {locator_name: patcher_name for patcher_name, locator_name in TO_LOCATOR.items()}
 
 
-def load_binaries(tables_dir):
-    names = {}
-    for t in glob.glob(os.path.join(tables_dir or '', '*.tsv')):
-        for line in open(t).read().splitlines()[1:]:
-            f = line.split('\t')
-            if len(f) >= 4:
-                names[(f[0], f[3], f[1].lower())] = f[5] if len(f) > 5 and f[5] != '-' else ''
-    return names
+def load_binary_names(tables_dir):
+    binary_names = {}
+    for table_path in glob.glob(os.path.join(tables_dir or '', '*.tsv')):
+        for line in open(table_path).read().splitlines()[1:]:
+            fields = line.split('\t')
+            if len(fields) >= 4:
+                binary_names[(fields[0], fields[3], fields[1].lower())] = fields[5] if len(fields) > 5 and fields[5] != '-' else ''
+    return binary_names
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('results_dir')
-    ap.add_argument('--tables')
-    ap.add_argument('--locator-csv')
-    ap.add_argument('--out', default='validate_results.csv')
-    a = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('results_dir')
+    parser.add_argument('--tables')
+    parser.add_argument('--locator-csv')
+    parser.add_argument('--out', default='validate_results.csv')
+    options = parser.parse_args()
 
-    binaries = load_binaries(a.tables)
-    locator = {}
-    if a.locator_csv:
-        for r in csv.DictReader(open(a.locator_csv, newline='')):
-            v = FROM_LOCATOR.get(r['variant'], r['variant'])
-            locator[(r['crate'], r['opt'], r['cmp_va'].lower(), v)] = r
+    binary_names = load_binary_names(options.tables)
+    locator_copies = {}
+    if options.locator_csv:
+        for locator_row in csv.DictReader(open(options.locator_csv, newline='')):
+            variant_name = FROM_LOCATOR.get(locator_row['variant'], locator_row['variant'])
+            locator_copies[(locator_row['crate'], locator_row['opt'], locator_row['cmp_va'].lower(), variant_name)] = locator_row
 
     rows = []
-    for path in sorted(glob.glob(os.path.join(a.results_dir, '*_0x*', '*', '*.json'))):
-        label = os.path.basename(os.path.dirname(os.path.dirname(path)))
-        opt = os.path.basename(os.path.dirname(path))
+    for result_path in sorted(glob.glob(os.path.join(options.results_dir, '*_0x*', '*', '*.json'))):
+        label = os.path.basename(os.path.dirname(os.path.dirname(result_path)))
+        opt = os.path.basename(os.path.dirname(result_path))
         crate, cmp_va = label.rsplit('_', 1)
-        variant = os.path.basename(path)[len(label) + 1:-len('.json')]
+        variant = os.path.basename(result_path)[len(label) + 1:-len('.json')]
         try:
-            d = json.load(open(path))
-            check = d['checks'][0]
+            result = json.load(open(result_path))
+            check = result['checks'][0]
             verdict = check.get('verdict', '')
-            failing = ';'.join(ax['axis'] for ax in check.get('axes', [])
-                               if ax.get('passed') is False)
+            failing_axes = ';'.join(axis['axis'] for axis in check.get('axes', [])
+                               if axis.get('passed') is False)
         except (ValueError, KeyError, IndexError):
-            verdict, failing = 'NO_RESULT', ''
+            verdict, failing_axes = 'NO_RESULT', ''
         expected = EXPECTED.get(variant, '')
         correct = int(verdict == expected) if expected else ''
-        loc = locator.get((crate, opt, cmp_va.lower(), variant))
-        recovered = loc.get('recovered', '') if loc else ''
-        e2e = ''
-        if loc and recovered != '' and correct != '':
-            e2e = int(recovered == '1' and correct == 1)
+        locator_copy = locator_copies.get((crate, opt, cmp_va.lower(), variant))
+        recovered = locator_copy.get('recovered', '') if locator_copy else ''
+        detected_end_to_end = ''
+        if locator_copy and recovered != '' and correct != '':
+            detected_end_to_end = int(recovered == '1' and correct == 1)
         rows.append({
             'crate': crate, 'opt': opt,
-            'binary': binaries.get((crate, opt, cmp_va.lower()), '') or (loc or {}).get('binary', ''),
+            'binary': binary_names.get((crate, opt, cmp_va.lower()), '') or (locator_copy or {}).get('binary', ''),
             'cmp_va': cmp_va, 'variant': variant,
             'locator_variant': TO_LOCATOR.get(variant, variant),
             'verdict': verdict, 'expected': expected, 'correct': correct,
-            'failing_axes': failing, 'locator_recovered': recovered,
-            'detected_end_to_end': e2e,
+            'failing_axes': failing_axes, 'locator_recovered': recovered,
+            'detected_end_to_end': detected_end_to_end,
         })
 
-    cols = ['crate', 'opt', 'binary', 'cmp_va', 'variant', 'locator_variant', 'verdict',
+    columns = ['crate', 'opt', 'binary', 'cmp_va', 'variant', 'locator_variant', 'verdict',
             'expected', 'correct', 'failing_axes', 'locator_recovered', 'detected_end_to_end']
-    with open(a.out, 'w', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        w.writeheader()
-        w.writerows(rows)
+    with open(options.out, 'w', newline='') as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
 
     # summary
-    by_var = defaultdict(lambda: [0, 0])
-    for r in rows:
-        if r['correct'] != '':
-            by_var[r['variant']][0] += r['correct']
-            by_var[r['variant']][1] += 1
-    checks = {(r['crate'], r['opt'], r['cmp_va']) for r in rows}
-    print(f"{len(checks)} checks, {len(rows)} verdicts -> {a.out}")
+    per_variant = defaultdict(lambda: [0, 0])
+    for row in rows:
+        if row['correct'] != '':
+            per_variant[row['variant']][0] += row['correct']
+            per_variant[row['variant']][1] += 1
+    checks = {(row['crate'], row['opt'], row['cmp_va']) for row in rows}
+    print(f"{len(checks)} checks, {len(rows)} verdicts -> {options.out}")
     print(f"{'variant':<15} {'correct':>8} {'of':>6} {'rate':>7}")
-    for v in EXPECTED:
-        if v in by_var:
-            c, n = by_var[v]
-            print(f"{v:<15} {c:>8} {n:>6} {100 * c / n:>6.1f}%")
-    tampered = [r for r in rows if r['variant'] != 'unmodified' and r['correct'] != '']
+    for variant_name in EXPECTED:
+        if variant_name in per_variant:
+            correct_count, total_count = per_variant[variant_name]
+            print(f"{variant_name:<15} {correct_count:>8} {total_count:>6} {100 * correct_count / total_count:>6.1f}%")
+    tampered = [row for row in rows if row['variant'] != 'unmodified' and row['correct'] != '']
     if tampered:
-        c = sum(r['correct'] for r in tampered)
-        print(f"{'all tampered':<15} {c:>8} {len(tampered):>6} {100 * c / len(tampered):>6.1f}%")
-    if locator:
-        seen = {(r['crate'], r['opt'], r['cmp_va'].lower(), r['variant']) for r in rows}
-        ran = {r['crate'] for r in rows}
-        in_scope = [k for k in locator if k[0] in ran]
-        missing = [k for k in in_scope if k not in seen]
-        print(f"locator copies with no validator verdict: {len(missing)} of {len(in_scope)}"
-              f" (crates run: {len(ran)})")
+        correct_count = sum(row['correct'] for row in tampered)
+        print(f"{'all tampered':<15} {correct_count:>8} {len(tampered):>6} {100 * correct_count / len(tampered):>6.1f}%")
+    if locator_copies:
+        seen_copies = {(row['crate'], row['opt'], row['cmp_va'].lower(), row['variant']) for row in rows}
+        crates_run = {row['crate'] for row in rows}
+        copies_in_scope = [copy_key for copy_key in locator_copies if copy_key[0] in crates_run]
+        missing = [copy_key for copy_key in copies_in_scope if copy_key not in seen_copies]
+        print(f"locator copies with no validator verdict: {len(missing)} of {len(copies_in_scope)}"
+              f" (crates run: {len(crates_run)})")
         if missing:
-            miss = os.path.splitext(a.out)[0] + '_missing.csv'
-            with open(miss, 'w', newline='') as f:
-                w = csv.writer(f)
-                w.writerow(['crate', 'opt', 'cmp_va', 'variant'])
-                for k in sorted(missing):
-                    w.writerow([k[0], k[1], k[2], TO_LOCATOR.get(k[3], k[3])])
-            print(f"  listed in {miss}")
+            missing_path = os.path.splitext(options.out)[0] + '_missing.csv'
+            with open(missing_path, 'w', newline='') as handle:
+                writer = csv.writer(handle)
+                writer.writerow(['crate', 'opt', 'cmp_va', 'variant'])
+                for copy_key in sorted(missing):
+                    writer.writerow([copy_key[0], copy_key[1], copy_key[2], TO_LOCATOR.get(copy_key[3], copy_key[3])])
+            print(f"  listed in {missing_path}")
 
 
 if __name__ == '__main__':

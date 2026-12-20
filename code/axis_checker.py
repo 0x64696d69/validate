@@ -1,20 +1,19 @@
-"""axis_checker.py - run the seven axes over one cmp address and decide a
-verdict.
-
-axes, in evaluation order:
-    0 SINK_INTEGRITY        panic_bounds_check bytes still match the pattern
-    1 PANIC_TARGET          a branch of the jump still reaches panic_bounds_check
-    2 BRANCH_COUPLED        the cmp is still followed by a conditional jump
-    3 FLAG_INTEGRITY        nothing between them corrupts the flags
-    4 UNSIGNED_CONDITION    the jump is still an unsigned comparison
-    5 REGISTER_CONSISTENCY  the cmp register still indexes the memory access
-    6 STRIDE_CONTAINED      scale * bound still fits the allocation or frame
-
-verdicts, highest priority first:
-    SINK_CORRUPTED, TARGET_HIJACKED, JUMP_MODIFIED, FLAG_CORRUPTED,
-    WRONG_CONDITION, WRONG_REGISTER, STRIDE_VIOLATED
-and VALID when every axis passes. UNRESOLVABLE when nothing can be determined.
-"""
+# axis_checker.py - run the seven axes over one cmp address and decide a
+# verdict.
+#
+# axes, in evaluation order:
+#     0 SINK_INTEGRITY        panic_bounds_check bytes still match the pattern
+#     1 PANIC_TARGET          a branch of the jump still reaches panic_bounds_check
+#     2 BRANCH_COUPLED        the cmp is still followed by a conditional jump
+#     3 FLAG_INTEGRITY        nothing between them corrupts the flags
+#     4 UNSIGNED_CONDITION    the jump is still an unsigned comparison
+#     5 REGISTER_CONSISTENCY  the cmp register still indexes the memory access
+#     6 STRIDE_CONTAINED      scale * bound still fits the allocation or frame
+#
+# verdicts, highest priority first:
+#     SINK_CORRUPTED, TARGET_HIJACKED, JUMP_MODIFIED, FLAG_CORRUPTED,
+#     WRONG_CONDITION, WRONG_REGISTER, STRIDE_VIOLATED
+# and VALID when every axis passes. UNRESOLVABLE when nothing can be determined.
 
 from __future__ import annotations
 
@@ -33,83 +32,82 @@ from panic_locator import PanicLocator
 
 DISASM_LOG_PATH = Path(__file__).resolve().parent / 'disasm_log.txt'
 
-_CURRENT_BINARY_PATH = ''  # set once in main(), read by log_disasm calls in check_address
+_CURRENT_BINARY_PATH = ''  # set once in main(), read by log_disassembly calls in check_address
 
 
-def log_disasm(source: str, binary: str, label: str, addr, mnem: str, ops: str):
-    """Append one line recording what an instruction was decoded as, so
-    separate invocations (patcher vs. axis_checker) can be diffed later
-    to confirm they agree on what's at a given offset/address. Same log
-    file and line format as patcher.py's log_disasm."""
-    with open(DISASM_LOG_PATH, 'a') as f:
-        f.write(f"{source}\t{binary}\t{label}\t{hex(addr)}\t{mnem}\t{ops}\n")
+def log_disassembly(source: str, binary: str, label: str, address, mnemonic: str, operands: str):
+    # append one line recording what an instruction was decoded as, so
+    # separate invocations (patcher vs. axis_checker) can be diffed later
+    # to confirm they agree on what's at a given offset/address. same log
+    # file and line format as patcher.py's log_disassembly.
+    with open(DISASM_LOG_PATH, 'a') as handle:
+        handle.write(f"{source}\t{binary}\t{label}\t{hex(address)}\t{mnemonic}\t{operands}\n")
 
 
 
-def parse_dr_regs(log_path: str, hit_index: int) -> dict[str, int]:
-    regs = {}
+def parse_dr_registers(log_path: str, hit_index: int) -> dict[str, int]:
+    registers = {}
     in_hit = False
-    with open(log_path) as f:
-        for line in f:
+    with open(log_path) as handle:
+        for line in handle:
             line = line.rstrip()
-            m = re.search(r'\[#(\d+)\]', line)
-            if m:
-                in_hit = (int(m.group(1)) == hit_index)
+            match = re.search(r'\[#(\d+)\]', line)
+            if match:
+                in_hit = (int(match.group(1)) == hit_index)
                 if in_hit:
-                    regs = {}
+                    registers = {}
                 continue
             if in_hit:
-                m = re.match(r'\s+(\w+)\s*=\s*(\d+)', line)
-                if m:
-                    regs[m.group(1)] = int(m.group(2))
+                match = re.match(r'\s+(\w+)\s*=\s*(\d+)', line)
+                if match:
+                    registers[match.group(1)] = int(match.group(2))
                 if line.strip() == '---':
                     break
-    return regs
+    return registers
 
 
 def parse_heap_from_dr_log(log_path: str, hit_index: int) -> dict[int, int]:
     live = {}
-    with open(log_path) as f:
-        for line in f:
+    with open(log_path) as handle:
+        for line in handle:
             if re.search(rf'\[#{hit_index}\]', line):
                 break
             line = line.strip()
-            m = re.search(r'\[heap\] ALLOC \S+ ptr=(0x[0-9a-f]+) bytes=(\d+)', line)
-            if m:
-                live[int(m.group(1), 16)] = int(m.group(2))
+            match = re.search(r'\[heap\] ALLOC \S+ ptr=(0x[0-9a-f]+) bytes=(\d+)', line)
+            if match:
+                live[int(match.group(1), 16)] = int(match.group(2))
                 continue
-            m = re.search(r'\[heap\] REALLOC old=(0x[0-9a-f]+) new=(0x[0-9a-f]+) bytes=(\d+)', line)
-            if m:
-                live.pop(int(m.group(1), 16), None)
-                live[int(m.group(2), 16)] = int(m.group(3))
+            match = re.search(r'\[heap\] REALLOC old=(0x[0-9a-f]+) new=(0x[0-9a-f]+) bytes=(\d+)', line)
+            if match:
+                live.pop(int(match.group(1), 16), None)
+                live[int(match.group(2), 16)] = int(match.group(3))
                 continue
-            m = re.search(r'\[heap\] FREE ptr=(0x[0-9a-f]+)', line)
-            if m:
-                live.pop(int(m.group(1), 16), None)
+            match = re.search(r'\[heap\] FREE ptr=(0x[0-9a-f]+)', line)
+            if match:
+                live.pop(int(match.group(1), 16), None)
     return live
 
 
 def parse_got_from_dr_log(log_path: str, hit_index: int) -> dict[int, int]:
-    """[got] lines for hit #N -> {got_slot_va: resolved_file_off}.
-
-    format: [got] slot=0x<slot> -> 0x<resolved> (+0x<offset>)
-    """
+    # [got] lines for hit #N -> {got_slot_va: resolved_file_off}.
+    #
+    # format: [got] slot=0x<slot> -> 0x<resolved> (+0x<offset>)
     got = {}
     in_hit = False
-    with open(log_path) as f:
-        for line in f:
-            m = re.search(r'\[#(\d+)\]', line)
-            if m:
-                in_hit = (int(m.group(1)) == hit_index)
+    with open(log_path) as handle:
+        for line in handle:
+            match = re.search(r'\[#(\d+)\]', line)
+            if match:
+                in_hit = (int(match.group(1)) == hit_index)
                 continue
             if in_hit:
-                m = re.search(
+                match = re.search(
                     r'\[got\] slot=(0x[0-9a-f]+) -> 0x[0-9a-f]+ \(\+(0x[0-9a-f]+)\)',
                     line)
-                if m:
-                    slot = int(m.group(1), 16)
-                    off  = int(m.group(2), 16)
-                    got[slot] = off
+                if match:
+                    slot = int(match.group(1), 16)
+                    offset  = int(match.group(2), 16)
+                    got[slot] = offset
     return got
 
 
@@ -154,7 +152,7 @@ AXIS_TO_VERDICT = {
 @dataclass
 class AxisResult:
     axis: str
-    passed: Optional[bool]   # None = skipped
+    passed: Optional[bool]   # none = skipped
     detail: str = ''
 
     def status_str(self) -> str:
@@ -167,19 +165,19 @@ class AxisResult:
 
 @dataclass
 class CheckResult:
-    addr: int
+    address: int
     verdict: str
     axes: list[AxisResult] = field(default_factory=list)
-    disasm_context: list[str] = field(default_factory=list)
+    disassembly_context: list[str] = field(default_factory=list)
     redirect_followup: Optional['CheckResult'] = None
 
     def summary(self) -> str:
-        lines = [f"CHECK @ {hex(self.addr)}  [{self.verdict}]"]
-        for ax in self.axes:
-            lines.append(f"  [{ax.status_str()}] {ax.axis}: {ax.detail}")
-        if self.disasm_context:
+        lines = [f"CHECK @ {hex(self.address)}  [{self.verdict}]"]
+        for axis in self.axes:
+            lines.append(f"  [{axis.status_str()}] {axis.axis}: {axis.detail}")
+        if self.disassembly_context:
             lines.append("  --- context ---")
-            for line in self.disasm_context:
+            for line in self.disassembly_context:
                 lines.append(f"  {line}")
         if self.redirect_followup is not None:
             lines.append(f"  --- redirect followup: cmp_va was a plain jmp, "
@@ -189,30 +187,30 @@ class CheckResult:
         return '\n'.join(lines)
 
     def to_dict(self) -> dict:
-        d = {
-            'addr': hex(self.addr),
+        result = {
+            'addr': hex(self.address),
             'verdict': self.verdict,
-            'axes': [{'axis': ax.axis, 'passed': ax.passed, 'detail': ax.detail}
-                     for ax in self.axes],
-            'disasm_context': self.disasm_context,
+            'axes': [{'axis': axis.axis, 'passed': axis.passed, 'detail': axis.detail}
+                     for axis in self.axes],
+            'disasm_context': self.disassembly_context,
         }
         if self.redirect_followup is not None:
-            d['redirect_followup'] = self.redirect_followup.to_dict()
-        return d
+            result['redirect_followup'] = self.redirect_followup.to_dict()
+        return result
 
 
 def compute_verdict(axes: list[AxisResult]) -> str:
-    """Return highest-priority failure verdict, or VALID if all pass/skip."""
+    # return highest-priority failure verdict, or VALID if all pass/skip.
     for verdict in VERDICT_PRIORITY:
-        axis_name = next(k for k, v in AXIS_TO_VERDICT.items() if v == verdict)
-        ax = next((a for a in axes if a.axis == axis_name), None)
-        if ax and ax.passed is False:
+        axis_name = next(axis_key for axis_key, verdict_value in AXIS_TO_VERDICT.items() if verdict_value == verdict)
+        axis_result = next((candidate for candidate in axes if candidate.axis == axis_name), None)
+        if axis_result and axis_result.passed is False:
             return verdict
     return 'VALID'
 
 
 # ---------------------------------------------------------------------------
-# Address conversion
+# address conversion
 # ---------------------------------------------------------------------------
 
 def build_elf_segments(data: bytes) -> list[tuple[int,int,int]]:
@@ -222,41 +220,40 @@ def build_elf_segments(data: bytes) -> list[tuple[int,int,int]]:
     e_phoff     = struct.unpack_from(endian+'Q', data, 32)[0]
     e_phentsize = struct.unpack_from(endian+'H', data, 54)[0]
     e_phnum     = struct.unpack_from(endian+'H', data, 56)[0]
-    segs = []
+    segments = []
     for i in range(e_phnum):
-        ph = struct.unpack_from(endian+'IIQQQQQQ', data, e_phoff + i*e_phentsize)
-        p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = ph
+        program_header = struct.unpack_from(endian+'IIQQQQQQ', data, e_phoff + i*e_phentsize)
+        p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = program_header
         if p_type == 1 and p_filesz > 0:
-            segs.append((p_offset, p_vaddr, p_filesz))
-    return segs
+            segments.append((p_offset, p_vaddr, p_filesz))
+    return segments
 
-def runtime_va_to_file(segs, load_base: int, runtime_va: int) -> Optional[int]:
+def runtime_va_to_file(segments, load_base: int, runtime_va: int) -> Optional[int]:
     file_va = runtime_va - load_base
-    for seg_off, seg_va, seg_size in segs:
-        if seg_va <= file_va < seg_va + seg_size:
-            return seg_off + (file_va - seg_va)
+    for segment_offset, segment_va, segment_size in segments:
+        if segment_va <= file_va < segment_va + segment_size:
+            return segment_offset + (file_va - segment_va)
     return None
 
-def file_to_va(segs, file_off: int) -> Optional[int]:
-    for seg_off, seg_va, seg_size in segs:
-        if seg_off <= file_off < seg_off + seg_size:
-            return seg_va + (file_off - seg_off)
+def file_to_va(segments, file_offset: int) -> Optional[int]:
+    for segment_offset, segment_va, segment_size in segments:
+        if segment_offset <= file_offset < segment_offset + segment_size:
+            return segment_va + (file_offset - segment_offset)
     return None
 
-def va_to_file(segs, va: int) -> Optional[int]:
-    for seg_off, seg_va, seg_size in segs:
-        if seg_va <= va < seg_va + seg_size:
-            return seg_off + (va - seg_va)
+def va_to_file(segments, va: int) -> Optional[int]:
+    for segment_offset, segment_va, segment_size in segments:
+        if segment_va <= va < segment_va + segment_size:
+            return segment_offset + (va - segment_va)
     return None
 
 
 def parse_relative_relocations(data: bytes) -> dict[int, int]:
-    """statically resolve R_X86_64_RELATIVE relocations -> {got_slot_va: resolved_va}.
-
-    read straight from the ELF bytes, so PANIC_TARGET's got fallback works with
-    no --dr-log at all - otherwise that path could only ever be filled from
-    runtime data, and a purely static run could never reach it.
-    """
+    # statically resolve R_X86_64_RELATIVE relocations -> {got_slot_va: resolved_va}.
+    #
+    # read straight from the ELF bytes, so PANIC_TARGET's got fallback works with
+    # no --dr-log at all - otherwise that path could only ever be filled from
+    # runtime data, and a purely static run could never reach it.
     if data[:4] != b'\x7fELF':
         raise ValueError("Not ELF")
     endian = '<' if data[5] == 1 else '>'
@@ -272,18 +269,18 @@ def parse_relative_relocations(data: bytes) -> dict[int, int]:
     relocations: dict[int, int] = {}
 
     for i in range(e_shnum):
-        sh_off = e_shoff + i * e_shentsize
-        sh_type = struct.unpack_from(endian + 'I', data, sh_off + 4)[0]
+        section_offset = e_shoff + i * e_shentsize
+        sh_type = struct.unpack_from(endian + 'I', data, section_offset + 4)[0]
         if sh_type != SHT_RELA:
             continue
-        sh_offset = struct.unpack_from(endian + 'Q', data, sh_off + 24)[0]
-        sh_size   = struct.unpack_from(endian + 'Q', data, sh_off + 32)[0]
+        sh_offset = struct.unpack_from(endian + 'Q', data, section_offset + 24)[0]
+        sh_size   = struct.unpack_from(endian + 'Q', data, section_offset + 32)[0]
 
         for j in range(sh_size // RELA_ENTSIZE):
-            entry_off = sh_offset + j * RELA_ENTSIZE
-            r_offset = struct.unpack_from(endian + 'Q', data, entry_off)[0]
-            r_info   = struct.unpack_from(endian + 'Q', data, entry_off + 8)[0]
-            r_addend = struct.unpack_from(endian + 'q', data, entry_off + 16)[0]
+            entry_offset = sh_offset + j * RELA_ENTSIZE
+            r_offset = struct.unpack_from(endian + 'Q', data, entry_offset)[0]
+            r_info   = struct.unpack_from(endian + 'Q', data, entry_offset + 8)[0]
+            r_addend = struct.unpack_from(endian + 'q', data, entry_offset + 16)[0]
             if (r_info & 0xffffffff) == R_X86_64_RELATIVE:
                 relocations[r_offset] = r_addend
 
@@ -291,66 +288,66 @@ def parse_relative_relocations(data: bytes) -> dict[int, int]:
 
 
 
-def r2_disasm(r2, va: int, n_insns: int) -> list[dict]:
-    raw = r2.cmdj(f'pdj {n_insns} @ {hex(va)}')
+def r2_disassemble(r2, va: int, instruction_count: int) -> list[dict]:
+    raw = r2.cmdj(f'pdj {instruction_count} @ {hex(va)}')
     if not raw:
         return []
     result = []
     for i in raw:
         if i.get('type') == 'ill' or i.get('disasm') == 'invalid':
             continue
-        addr = i.get('addr', i.get('offset'))
-        if addr is None:
+        address = i.get('addr', i.get('offset'))
+        if address is None:
             print(f"[FATAL] r2_disasm: instruction has neither 'addr' nor 'offset' key @ query va={hex(va)}")
             print(f"[FATAL] full raw instruction dict: {i!r}")
             print(f"[FATAL] full raw response for this query: {raw!r}")
             sys.exit(1)
-        disasm = i.get('disasm', '')
-        parts  = disasm.split(None, 1)
-        mnem   = parts[0].lower() if parts else ''
-        ops    = parts[1] if len(parts) > 1 else ''
+        disassembly = i.get('disasm', '')
+        parts  = disassembly.split(None, 1)
+        mnemonic   = parts[0].lower() if parts else ''
+        operands    = parts[1] if len(parts) > 1 else ''
         result.append({
-            'va':       addr,
-            'mnem':     mnem,
-            'operands': ops,
+            'va':       address,
+            'mnem':     mnemonic,
+            'operands': operands,
             'length':   i.get('size', 1),
             'jump':     i.get('jump'),
             # r2's resolved memory operand address, e.g. the GOT slot of
             # `mov rax, qword [rip + X]`. needed because r2 sometimes prints a
-            # reloc name in place of the address in the disasm text.
+            # reloc name in place of the address in the disassembly text.
             'ptr':      i.get('ptr'),
         })
     return result
 
-def r2_disasm_back(r2, va: int, n_insns: int) -> list[dict]:
-    raw = r2.cmdj(f'pdj -{n_insns} @ {hex(va)}')
+def r2_disassemble_back(r2, va: int, instruction_count: int) -> list[dict]:
+    raw = r2.cmdj(f'pdj -{instruction_count} @ {hex(va)}')
     if not raw:
         return []
     result = []
     for i in raw:
         if i.get('type') == 'ill' or i.get('disasm') == 'invalid':
             continue
-        addr = i.get('addr', i.get('offset'))
-        if addr is None:
+        address = i.get('addr', i.get('offset'))
+        if address is None:
             print(f"[FATAL] r2_disasm_back: instruction has neither 'addr' nor 'offset' key @ query va={hex(va)}")
             print(f"[FATAL] full raw instruction dict: {i!r}")
             print(f"[FATAL] full raw response for this query: {raw!r}")
             sys.exit(1)
-        disasm = i.get('disasm', '')
-        parts  = disasm.split(None, 1)
-        mnem   = parts[0].lower() if parts else ''
-        ops    = parts[1] if len(parts) > 1 else ''
+        disassembly = i.get('disasm', '')
+        parts  = disassembly.split(None, 1)
+        mnemonic   = parts[0].lower() if parts else ''
+        operands    = parts[1] if len(parts) > 1 else ''
         result.append({
-            'va':       addr,
-            'mnem':     mnem,
-            'operands': ops,
+            'va':       address,
+            'mnem':     mnemonic,
+            'operands': operands,
             'length':   i.get('size', 1),
             'jump':     i.get('jump'),
         })
     return result
 
 
-def _follow_jumps(r2, start_va: int, max_hops: int = 5, max_insns: int = 20) -> list[dict]:
+def _follow_jumps(r2, start_va: int, max_hops: int = 5, max_instructions: int = 20) -> list[dict]:
     result  = []
     current = start_va
     hops    = 0
@@ -359,213 +356,212 @@ def _follow_jumps(r2, start_va: int, max_hops: int = 5, max_insns: int = 20) -> 
         if current in visited:
             break
         visited.add(current)
-        insns = r2_disasm(r2, current, max_insns)
-        if not insns:
+        instructions = r2_disassemble(r2, current, max_instructions)
+        if not instructions:
             break
-        for insn in insns:
-            result.append(insn)
-            mnem = insn['mnem']
-            if mnem in COND_JUMPS:
+        for instruction in instructions:
+            result.append(instruction)
+            mnemonic = instruction['mnem']
+            if mnemonic in COND_JUMPS:
                 return result
-            # A new cmp/test/sub would overwrite flags - stop here
-            if mnem in ('cmp', 'test', 'sub') and len(result) > 1:
+            # a new cmp/test/sub would overwrite flags - stop here
+            if mnemonic in ('cmp', 'test', 'sub') and len(result) > 1:
                 return result
-            if mnem == 'jmp':
-                target = insn['jump']
+            if mnemonic == 'jmp':
+                target = instruction['jump']
                 if target is None:
                     return result
-                fall_through = insn['va'] + insn['length']
+                fall_through = instruction['va'] + instruction['length']
                 if abs(target - fall_through) <= 6:
                     return result
                 current = target
                 hops += 1
                 break
-            if mnem in ('ret', 'call', 'int3'):
+            if mnemonic in ('ret', 'call', 'int3'):
                 return result
         else:
             break
     return result
 
 
-def _find_jump(insns: list[dict]) -> Optional[dict]:
-    """Find first conditional jump in instruction list."""
-    for insn in insns[1:]:
-        if insn['mnem'] in COND_JUMPS:
-            return insn
+def _find_jump(instructions: list[dict]) -> Optional[dict]:
+    # find first conditional jump in instruction list.
+    for instruction in instructions[1:]:
+        if instruction['mnem'] in COND_JUMPS:
+            return instruction
     return None
 
 
 
-def verify_panic_pattern(data: bytes, panic_file_off: int, pattern_hex: str) -> bool:
-    i, off = 0, panic_file_off
+def verify_panic_pattern(data: bytes, panic_file_offset: int, pattern_hex: str) -> bool:
+    i, offset = 0, panic_file_offset
     while i < len(pattern_hex):
         if pattern_hex[i:i+2] == '??':
-            i += 2; off += 1; continue
-        if off >= len(data) or data[off] != int(pattern_hex[i:i+2], 16):
+            i += 2; offset += 1; continue
+        if offset >= len(data) or data[offset] != int(pattern_hex[i:i+2], 16):
             return False
-        i += 2; off += 1
+        i += 2; offset += 1
     return True
 
 
 def axis_sink_integrity(binary_data: Optional[bytes],
-                        panic_file_off: Optional[int],
+                        panic_file_offset: Optional[int],
                         panic_pattern: Optional[str]) -> AxisResult:
-    """Axis 0: panic_bounds_check bytes match the known pattern."""
-    if binary_data is None or panic_file_off is None or panic_pattern is None:
+    # axis 0: panic_bounds_check bytes match the known pattern.
+    if binary_data is None or panic_file_offset is None or panic_pattern is None:
         return AxisResult('SINK_INTEGRITY', None, 'skipped - pattern or offset unavailable')
-    ok = verify_panic_pattern(binary_data, panic_file_off, panic_pattern)
+    ok = verify_panic_pattern(binary_data, panic_file_offset, panic_pattern)
     return AxisResult('SINK_INTEGRITY', ok,
         'panic_bounds_check pattern matches' if ok
         else 'panic_bounds_check bytes mismatch - sink may be corrupted')
 
 
-def _resolve_one_jmp_hop(r2, t: int) -> int:
-    """if t is itself a bare jmp, return its destination, else t. one hop only.
+def _resolve_one_jump_hop(r2, target: int) -> int:
+    # if target is itself a bare jmp, return its destination, else target. one hop only.
+    #
+    # purely additive: a target whose first instruction is a jmp could never have
+    # matched the call-based scans in axis_panic_target anyway (a jmp is not a
+    # call), so nothing that passes today can change.
+    instructions = r2_disassemble(r2, target, 1)
+    if instructions and instructions[0]['mnem'] == 'jmp' and instructions[0]['jump'] is not None:
+        return instructions[0]['jump']
+    return target
 
-    purely additive: a target whose first instruction is a jmp could never have
-    matched the call-based scans in axis_panic_target anyway (a jmp is not a
-    call), so nothing that passes today can change.
-    """
-    insn = r2_disasm(r2, t, 1)
-    if insn and insn[0]['mnem'] == 'jmp' and insn[0]['jump'] is not None:
-        return insn[0]['jump']
-    return t
 
-
-def axis_panic_target(r2, insns_fwd: list[dict],
+def axis_panic_target(r2, instructions_forward: list[dict],
                       panic_va: Optional[int],
-                      panic_file_off: int = None,
+                      panic_file_offset: int = None,
                       got_resolutions: dict = None,
                       access_va: Optional[int] = None) -> AxisResult:
-    """Axis 1: one branch of the conditional jump leads to panic_bounds_check."""
+    # axis 1: one branch of the conditional jump leads to panic_bounds_check.
     if panic_va is None:
         return AxisResult('PANIC_TARGET', None, 'skipped - panic VA unavailable')
-    jump_insn = _find_jump(insns_fwd)
-    if jump_insn is None:
+    jump_instruction = _find_jump(instructions_forward)
+    if jump_instruction is None:
         return AxisResult('PANIC_TARGET', None, 'skipped - no conditional jump found')
 
     raw_targets = set()
-    if jump_insn['jump'] is not None:
-        raw_targets.add(jump_insn['jump'])
-    raw_targets.add(jump_insn['va'] + jump_insn['length'])
+    if jump_instruction['jump'] is not None:
+        raw_targets.add(jump_instruction['jump'])
+    raw_targets.add(jump_instruction['va'] + jump_instruction['length'])
 
     # follow bare jmp hops only when the destination is before access_va. a cave
     # that jumps back into the normal path must not be followed - scanning it
     # would find the real panic and falsely pass the no_sink variants.
     all_targets = set()
-    for t in raw_targets:
-        resolved = _resolve_one_jmp_hop(r2, t)
+    for target in raw_targets:
+        resolved = _resolve_one_jump_hop(r2, target)
         if access_va is not None and resolved >= access_va:
-            all_targets.add(t)  # keep original, don't follow the hop
+            all_targets.add(target)  # keep original, don't follow the hop
         else:
             all_targets.add(resolved)
 
-    fall_through_va = jump_insn['va'] + jump_insn['length']
+    fall_through_va = jump_instruction['va'] + jump_instruction['length']
 
     print(f"[DBG] PANIC_TARGET: panic_va={hex(panic_va)} access_va={hex(access_va) if access_va else None}")
-    print(f"[DBG] PANIC_TARGET: jump={jump_insn['mnem']} @ {hex(jump_insn['va'])} "
-          f"raw_targets={[hex(t) for t in raw_targets]} resolved_targets={[hex(t) for t in all_targets]}")
+    print(f"[DBG] PANIC_TARGET: jump={jump_instruction['mnem']} @ {hex(jump_instruction['va'])} "
+          f"raw_targets={[hex(target) for target in raw_targets]} resolved_targets={[hex(target) for target in all_targets]}")
 
     if panic_va in all_targets:
         return AxisResult('PANIC_TARGET', True,
                           f"jump -> panic_bounds_check @ {hex(panic_va)}")
 
-    for t in all_targets:
-        is_fallthrough = (t == fall_through_va)
+    for target in all_targets:
+        is_fallthrough = (target == fall_through_va)
         # the fall-through is the normal path, not the panic path
-        if is_fallthrough and access_va is not None and t >= access_va:
-            print(f"[DBG] PANIC_TARGET: skipping fall-through {hex(t)} >= access_va {hex(access_va)}")
+        if is_fallthrough and access_va is not None and target >= access_va:
+            print(f"[DBG] PANIC_TARGET: skipping fall-through {hex(target)} >= access_va {hex(access_va)}")
             continue
-        deeper = r2_disasm(r2, t, 5)
-        print(f"[DBG] PANIC_TARGET: scanning target {hex(t)}: {[(hex(i['va']), i['mnem']) for i in deeper]}")
-        for insn in deeper:
-            # Only sentinel-gate fall-through scans. The taken branch leads
+        deeper = r2_disassemble(r2, target, 5)
+        print(f"[DBG] PANIC_TARGET: scanning target {hex(target)}: {[(hex(i['va']), i['mnem']) for i in deeper]}")
+        for instruction in deeper:
+            # only sentinel-gate fall-through scans. the taken branch leads
             # to panic (or a cave) and can be anywhere in the binary.
-            if is_fallthrough and access_va is not None and insn['va'] >= access_va:
-                print(f"[DBG] PANIC_TARGET: stopping fall-through scan at {hex(insn['va'])} >= access_va {hex(access_va)}")
+            if is_fallthrough and access_va is not None and instruction['va'] >= access_va:
+                print(f"[DBG] PANIC_TARGET: stopping fall-through scan at {hex(instruction['va'])} >= access_va {hex(access_va)}")
                 break
-            if insn['mnem'] == 'call' and insn['jump'] == panic_va:
+            if instruction['mnem'] == 'call' and instruction['jump'] == panic_va:
                 return AxisResult('PANIC_TARGET', True,
-                                  f"jump -> {hex(t)} -> call panic @ {hex(panic_va)}")
+                                  f"jump -> {hex(target)} -> call panic @ {hex(panic_va)}")
 
     if got_resolutions and panic_va is not None:
-        for t in all_targets:
-            is_fallthrough = (t == fall_through_va)
-            print(f"[DBG] PANIC_TARGET: GOT fallback - target={hex(t)}")
-            # Same sentinel: skip fall-through on or past access, never skip taken branch
-            if is_fallthrough and access_va is not None and t >= access_va:
-                print(f"[DBG] PANIC_TARGET: GOT scan skipped - fall-through {hex(t)} >= access_va {hex(access_va)}")
+        for target in all_targets:
+            is_fallthrough = (target == fall_through_va)
+            print(f"[DBG] PANIC_TARGET: GOT fallback - target={hex(target)}")
+            # same sentinel: skip fall-through on or past access, never skip taken branch
+            if is_fallthrough and access_va is not None and target >= access_va:
+                print(f"[DBG] PANIC_TARGET: GOT scan skipped - fall-through {hex(target)} >= access_va {hex(access_va)}")
                 continue
-            deeper = r2_disasm(r2, t, 16)
-            print(f"[DBG] PANIC_TARGET: GOT scan of target {hex(t)}: "
+            deeper = r2_disassemble(r2, target, 16)
+            print(f"[DBG] PANIC_TARGET: GOT scan of target {hex(target)}: "
                   f"{[(hex(i['va']), i['mnem'], i['operands'][:30]) for i in deeper]}")
-            for idx, insn in enumerate(deeper):
-                # Only sentinel-gate fall-through mid-scan
-                if is_fallthrough and access_va is not None and insn['va'] >= access_va:
-                    print(f"[DBG] PANIC_TARGET: GOT scan stopped at {hex(insn['va'])} >= access_va")
+            for index, instruction in enumerate(deeper):
+                # only sentinel-gate fall-through mid-scan
+                if is_fallthrough and access_va is not None and instruction['va'] >= access_va:
+                    print(f"[DBG] PANIC_TARGET: GOT scan stopped at {hex(instruction['va'])} >= access_va")
                     break
                 # direct calls were handled by the scan above
-                is_direct = insn.get('jump') is not None and '[' not in insn['operands']
-                if insn['mnem'] != 'call' or is_direct:
+                is_direct = instruction.get('jump') is not None and '[' not in instruction['operands']
+                if instruction['mnem'] != 'call' or is_direct:
                     continue
-                resolved, how = resolve_indirect_call(insn, deeper[:idx], got_resolutions)
-                print(f"[DBG] PANIC_TARGET: indirect call @ {hex(insn['va'])} "
-                      f"'{insn['operands']}' via {how} -> "
+                resolved, how = resolve_indirect_call(instruction, deeper[:index], got_resolutions)
+                print(f"[DBG] PANIC_TARGET: indirect call @ {hex(instruction['va'])} "
+                      f"'{instruction['operands']}' via {how} -> "
                       f"{hex(resolved) if resolved else None} panic={hex(panic_va)}")
                 if resolved == panic_va:
                     return AxisResult('PANIC_TARGET', True,
-                        f"jump -> {hex(t)} -> call @ {hex(insn['va'])} via {how} "
+                        f"jump -> {hex(target)} -> call @ {hex(instruction['va'])} via {how} "
                         f"resolved to panic @ {hex(panic_va)}")
                 # last resort: r2's own resolved jump field
-                if insn.get('jump') == panic_va:
+                if instruction.get('jump') == panic_va:
                     return AxisResult('PANIC_TARGET', True,
-                        f"jump -> {hex(t)} -> indirect call @ "
-                        f"{hex(insn['va'])} resolved via r2 to panic @ {hex(panic_va)}")
+                        f"jump -> {hex(target)} -> indirect call @ "
+                        f"{hex(instruction['va'])} resolved via r2 to panic @ {hex(panic_va)}")
 
     return AxisResult('PANIC_TARGET', False,
         f"neither branch leads to panic @ {hex(panic_va)} "
-        f"(targets: {[hex(t) for t in all_targets]})")
-def axis_branch_coupled(insns_fwd: list[dict]) -> AxisResult:
-    """Axis 2: cmp is followed by a conditional jump."""
-    jump_insn = _find_jump(insns_fwd)
-    if jump_insn:
+        f"(targets: {[hex(target) for target in all_targets]})")
+def axis_branch_coupled(instructions_forward: list[dict]) -> AxisResult:
+    # axis 2: cmp is followed by a conditional jump.
+    jump_instruction = _find_jump(instructions_forward)
+    if jump_instruction:
         return AxisResult('BRANCH_COUPLED', True,
-                          f"found {jump_insn['mnem']} @ {hex(jump_insn['va'])}")
+                          f"found {jump_instruction['mnem']} @ {hex(jump_instruction['va'])}")
     return AxisResult('BRANCH_COUPLED', False, "no conditional jump found after cmp")
 
 
-def axis_flag_integrity(insns_fwd: list[dict]) -> tuple[AxisResult, Optional[dict]]:
-    """Axis 3: no flag-corrupting instruction between cmp and conditional jump."""
+def axis_flag_integrity(instructions_forward: list[dict]) -> tuple[AxisResult, Optional[dict]]:
+    # axis 3: no flag-corrupting instruction between cmp and conditional jump.
     WINDOW = 4
-    for insn in insns_fwd[1:WINDOW+1]:
-        if insn['mnem'] in COND_JUMPS:
+    for instruction in instructions_forward[1:WINDOW+1]:
+        if instruction['mnem'] in COND_JUMPS:
             return AxisResult('FLAG_INTEGRITY', True,
-                              f"no corruption before {insn['mnem']}"), insn
-        if insn['mnem'] in FLAG_CORRUPTING:
-            detail = f"flag-corrupting '{insn['mnem']}' @ {hex(insn['va'])} before jump"
-            idx = insns_fwd.index(insn)
-            for j in insns_fwd[idx+1:WINDOW+1]:
+                              f"no corruption before {instruction['mnem']}"), instruction
+        if instruction['mnem'] in FLAG_CORRUPTING:
+            detail = f"flag-corrupting '{instruction['mnem']}' @ {hex(instruction['va'])} before jump"
+            index = instructions_forward.index(instruction)
+            for j in instructions_forward[index+1:WINDOW+1]:
                 if j['mnem'] in COND_JUMPS:
                     return AxisResult('FLAG_INTEGRITY', False, detail), j
             return AxisResult('FLAG_INTEGRITY', False, detail), None
-    jump_insn = _find_jump(insns_fwd)
-    if jump_insn is None:
+    jump_instruction = _find_jump(instructions_forward)
+    if jump_instruction is None:
         return AxisResult('FLAG_INTEGRITY', None, 'skipped - no conditional jump found'), None
     return AxisResult('FLAG_INTEGRITY', True,
-                      f"no corruption before {jump_insn['mnem']}"), jump_insn
+                      f"no corruption before {jump_instruction['mnem']}"), jump_instruction
 
 
-def axis_unsigned_condition(jump_insn: Optional[dict]) -> AxisResult:
-    """Axis 4: conditional jump must be unsigned."""
-    if jump_insn is None:
+def axis_unsigned_condition(jump_instruction: Optional[dict]) -> AxisResult:
+    # axis 4: conditional jump must be unsigned.
+    if jump_instruction is None:
         return AxisResult('UNSIGNED_CONDITION', None, 'skipped - no jump instruction available')
-    mnem = jump_insn['mnem']
-    if mnem in UNSIGNED_JUMPS:
-        return AxisResult('UNSIGNED_CONDITION', True, f"{mnem} is unsigned")
-    if mnem in SIGNED_JUMPS:
+    mnemonic = jump_instruction['mnem']
+    if mnemonic in UNSIGNED_JUMPS:
+        return AxisResult('UNSIGNED_CONDITION', True, f"{mnemonic} is unsigned")
+    if mnemonic in SIGNED_JUMPS:
         return AxisResult('UNSIGNED_CONDITION', False,
-                          f"{mnem} is signed - should be unsigned")
-    return AxisResult('UNSIGNED_CONDITION', None, f"unknown jump type: {mnem}")
+                          f"{mnemonic} is signed - should be unsigned")
+    return AxisResult('UNSIGNED_CONDITION', None, f"unknown jump type: {mnemonic}")
 
 
 # every gpr spelling mapped to one canonical name, so edi/di/dil and rdi count
@@ -580,20 +576,20 @@ for canon, variants in [
     ('rdi', ['rdi', 'edi', 'di', 'dil']),
     ('rbp', ['rbp', 'ebp', 'bp', 'bpl']),
     ('rsp', ['rsp', 'esp', 'sp', 'spl']),
-] + [(f'r{n}', [f'r{n}', f'r{n}d', f'r{n}w', f'r{n}b']) for n in range(8, 16)]:
-    for v in variants:
-        _REG_ALIASES[v] = canon
+] + [(f'r{register_number}', [f'r{register_number}', f'r{register_number}d', f'r{register_number}w', f'r{register_number}b']) for register_number in range(8, 16)]:
+    for alias in variants:
+        _REG_ALIASES[alias] = canon
 
 _REG_PATTERN = re.compile(r'\b(' + '|'.join(sorted(_REG_ALIASES, key=len, reverse=True)) + r')\b')
 
 
-def extract_registers(op_str: str) -> set[str]:
-    """Every register mentioned in an operand string, normalized to canonical 64-bit names."""
-    return {_REG_ALIASES[m.group(1)] for m in _REG_PATTERN.finditer(op_str.lower())}
+def extract_registers(operand_string: str) -> set[str]:
+    # every register mentioned in an operand string, normalized to canonical 64-bit names.
+    return {_REG_ALIASES[match.group(1)] for match in _REG_PATTERN.finditer(operand_string.lower())}
 
 
 # ---------------------------------------------------------------------------
-# Indirect call resolution (shared with confirm_checks.py)
+# indirect call resolution (shared with confirm_checks.py)
 # ---------------------------------------------------------------------------
 
 # instructions whose first operand is read, not written
@@ -606,89 +602,88 @@ _IMPLICIT_CLOBBERS = {
 }
 
 
-def _mem_operand_va(insn: dict) -> Optional[int]:
-    """Address of an instruction's [memory] operand: rip-relative, absolute,
-    or r2's own resolved `ptr` when the text shows a reloc name instead."""
-    ops = insn['operands'].lower()
-    m = re.search(r'\[rip\s*([+-])\s*(0x[0-9a-f]+)\]', ops)
-    if m:
-        off = int(m.group(2), 16)
-        return insn['va'] + insn['length'] + (off if m.group(1) == '+' else -off)
-    m = re.search(r'\[(0x[0-9a-f]+)\]', ops)
-    if m:
-        return int(m.group(1), 16)
-    return insn.get('ptr')
+def _memory_operand_va(instruction: dict) -> Optional[int]:
+    # address of an instruction's [memory] operand: rip-relative, absolute,
+    # or r2's own resolved `ptr` when the text shows a reloc name instead.
+    operands = instruction['operands'].lower()
+    match = re.search(r'\[rip\s*([+-])\s*(0x[0-9a-f]+)\]', operands)
+    if match:
+        offset = int(match.group(2), 16)
+        return instruction['va'] + instruction['length'] + (offset if match.group(1) == '+' else -offset)
+    match = re.search(r'\[(0x[0-9a-f]+)\]', operands)
+    if match:
+        return int(match.group(1), 16)
+    return instruction.get('ptr')
 
 
-def resolve_indirect_call(call_insn: dict, prior_insns: list[dict],
+def resolve_indirect_call(call_instruction: dict, prior_instructions: list[dict],
                           got_resolutions: dict) -> tuple[Optional[int], str]:
-    """Where an indirect call goes, or (None, reason) if it can't be pinned down.
-
-    call qword [slot]  -> the slot's GOT resolution.
-    call reg           -> the most recent write to reg in prior_insns (the
-                          straight-line code before the call, oldest first)
-                          must be `mov reg, [slot]` (GOT resolution) or
-                          `lea reg, [addr]` (addr itself). anything else that
-                          writes reg first, or a jmp/call/ret/conditional jump
-                          in between, leaves it unresolved.
-    """
-    ops = call_insn['operands'].strip().lower()
-    if '[' in ops:
-        slot = _mem_operand_va(call_insn)
+    # where an indirect call goes, or (None, reason) if it can't be pinned down.
+    #
+    # call qword [slot]  -> the slot's GOT resolution.
+    # call reg           -> the most recent write to reg in prior_instructions (the
+    #                       straight-line code before the call, oldest first)
+    #                       must be `mov reg, [slot]` (GOT resolution) or
+    #                       `lea reg, [address]` (address itself). anything else that
+    #                       writes reg first, or a jmp/call/ret/conditional jump
+    #                       in between, leaves it unresolved.
+    operands = call_instruction['operands'].strip().lower()
+    if '[' in operands:
+        slot = _memory_operand_va(call_instruction)
         if slot is None:
-            return None, f"cannot read slot of '{ops}'"
+            return None, f"cannot read slot of '{operands}'"
         return got_resolutions.get(slot), f"GOT[{hex(slot)}]"
 
-    reg = _REG_ALIASES.get(ops)
-    if reg is None:
-        return None, f"unsupported call operand '{ops}'"
+    register = _REG_ALIASES.get(operands)
+    if register is None:
+        return None, f"unsupported call operand '{operands}'"
 
-    for prev in reversed(prior_insns):
-        mnem = prev['mnem']
-        if mnem in ('jmp', 'call', 'ret') or mnem in COND_JUMPS:
-            return None, f"left straight-line code at {mnem} @ {hex(prev['va'])}"
-        if mnem in _IMPLICIT_CLOBBERS:
-            return None, f"{reg} possibly clobbered by {mnem} @ {hex(prev['va'])}"
-        dst = prev['operands'].split(',', 1)[0]
-        if mnem in _NON_WRITING or '[' in dst or reg not in extract_registers(dst):
+    for previous in reversed(prior_instructions):
+        mnemonic = previous['mnem']
+        if mnemonic in ('jmp', 'call', 'ret') or mnemonic in COND_JUMPS:
+            return None, f"left straight-line code at {mnemonic} @ {hex(previous['va'])}"
+        if mnemonic in _IMPLICIT_CLOBBERS:
+            return None, f"{register} possibly clobbered by {mnemonic} @ {hex(previous['va'])}"
+        destination = previous['operands'].split(',', 1)[0]
+        if mnemonic in _NON_WRITING or '[' in destination or register not in extract_registers(destination):
             continue
-        # prev is the last write to reg
-        if mnem == 'mov' and ',' in prev['operands'] and '[' in prev['operands'].split(',', 1)[1]:
-            slot = _mem_operand_va(prev)
+        # previous is the last write to the register
+        if mnemonic == 'mov' and ',' in previous['operands'] and '[' in previous['operands'].split(',', 1)[1]:
+            slot = _memory_operand_va(previous)
             if slot is None:
-                return None, f"cannot read slot of '{prev['operands']}'"
+                return None, f"cannot read slot of '{previous['operands']}'"
             return got_resolutions.get(slot), \
-                f"{reg} <- GOT[{hex(slot)}] @ {hex(prev['va'])}"
-        if mnem == 'lea':
-            addr = _mem_operand_va(prev)
-            return addr, f"{reg} <- lea {hex(addr) if addr else '?'} @ {hex(prev['va'])}"
-        return None, f"{reg} last written by '{mnem} {prev['operands']}' @ {hex(prev['va'])}"
-    return None, f"no load of {reg} before the call in the scanned code"
+                f"{register} <- GOT[{hex(slot)}] @ {hex(previous['va'])}"
+        if mnemonic == 'lea':
+            address = _memory_operand_va(previous)
+            return address, f"{register} <- lea {hex(address) if address else '?'} @ {hex(previous['va'])}"
+        return None, f"{register} last written by '{mnemonic} {previous['operands']}' @ {hex(previous['va'])}"
+    return None, f"no load of {register} before the call in the scanned code"
 
 
-def extract_bracket_operand(op_str: str) -> Optional[str]:
-    """Return the substring inside [...] (the memory operand), or None if there isn't one."""
-    start = op_str.find('[')
+def extract_bracket_operand(operand_string: str) -> Optional[str]:
+    # return the substring inside [...] (the memory operand), or None if there isn't one.
+    start = operand_string.find('[')
     if start == -1:
         return None
-    end = op_str.find(']', start)
+    end = operand_string.find(']', start)
     if end == -1:
         return None
-    return op_str[start:end + 1]
+    return operand_string[start:end + 1]
 
 
 PROPAGATING_MNEMS = ('mov', 'lea', 'add', 'sub', 'movzx', 'movsx')
 
 
-def _stack_slot(mem_operand: Optional[str]) -> Optional[str]:
-    """A canonical key for a plain stack slot like [rsp + 0x28] or [rbp - 8],
-    or None if the operand is anything else (indexed, non-stack base, ...)."""
-    if mem_operand is None:
+def _stack_slot(memory_operand: Optional[str]) -> Optional[str]:
+    # a canonical key for a plain stack slot like [rsp + 0x28] or [rbp - 8],
+    # or None if the operand is anything else (indexed, non-stack base, ...).
+    if memory_operand is None:
         return None
-    regs = extract_registers(mem_operand)
-    if len(regs) != 1 or not regs <= {'rsp', 'rbp'}:
+    registers = extract_registers(memory_operand)
+    if len(registers) != 1 or not registers <= {'rsp', 'rbp'}:
         return None
-    return re.sub(r'\s+', '', mem_operand.lower())
+    return re.sub(r'\s+', '', memory_operand.lower())
 
 
 # instructions that move rsp, after which rsp-relative slot keys no longer
@@ -696,325 +691,319 @@ def _stack_slot(mem_operand: Optional[str]) -> Optional[str]:
 _RSP_MOVERS = ('push', 'pop', 'call', 'ret', 'enter', 'leave')
 
 
-def trace_index_access(checked_regs: set[str], cmp_va: int,
-                       insns_after: list[dict],
-                       insns_before: Optional[list[dict]] = None,
+def trace_index_access(checked_registers: set[str], cmp_va: int,
+                       instructions_after: list[dict],
+                       instructions_before: Optional[list[dict]] = None,
                        skip_vas: Optional[set[int]] = None
                        ) -> tuple[Optional[dict], set[str]]:
-    """
-    find the first memory access, in insns_after (the straight-line code after
-    the cmp), indexed by a register holding the checked value. returns
-    (access_insn, the registers that matched), or (None, set()).
-
-    shared by Register Consistency and the access finder in
-    test_access_heuristic.py, so both follow the value the same way.
-
-    what counts as holding the checked value:
-      - width aliases (edi vs rdi are the same register)
-      - a register written from a related one: `mov rax, rdi; shl rax, 4;
-        mov rbx, [rcx + rax + 8]` accesses through rax, which still counts
-      - a stack slot holding the checked value, and any register later loaded
-        from it. at o0 rustc keeps the index in a slot and reloads it: `mov rax,
-        [rsp+0x28]; cmp rax, 0xa; ...; mov rsi, [rsp+0x28]; lea rax, [rsp +
-        rsi*8]`. the slot is related if the checked register was loaded from it
-        right before the cmp (insns_before, oldest first, trusted only if it
-        ends exactly at cmp_va) or stored to it after.
-
-    and what stops counting:
-      - a related register overwritten by mov/lea/movzx/movsx from unrelated
-        sources
-      - a related slot overwritten by an unrelated store; all rsp-relative
-        slots once rsp moves (push/pop/call/...)
-
-    a store to memory is not a register write: `mov [rsp + 8], rax` must not
-    make rsp related.
-
-    skip_vas: accesses already attributed to another check, passed over.
-    """
+    # find the first memory access, in instructions_after (the straight-line code after
+    # the cmp), indexed by a register holding the checked value. returns
+    # (access_instruction, the registers that matched), or (None, set()).
+    #
+    # shared by Register Consistency and the access finder in
+    # test_access_heuristic.py, so both follow the value the same way.
+    #
+    # what counts as holding the checked value:
+    #   - width aliases (edi vs rdi are the same register)
+    #   - a register written from a related one: `mov rax, rdi; shl rax, 4;
+    #     mov rbx, [rcx + rax + 8]` accesses through rax, which still counts
+    #   - a stack slot holding the checked value, and any register later loaded
+    #     from it. at o0 rustc keeps the index in a slot and reloads it: `mov rax,
+    #     [rsp+0x28]; cmp rax, 0xa; ...; mov rsi, [rsp+0x28]; lea rax, [rsp +
+    #     rsi*8]`. the slot is related if the checked register was loaded from it
+    #     right before the cmp (instructions_before, oldest first, trusted only if it
+    #     ends exactly at cmp_va) or stored to it after.
+    #
+    # and what stops counting:
+    #   - a related register overwritten by mov/lea/movzx/movsx from unrelated
+    #     sources
+    #   - a related slot overwritten by an unrelated store; all rsp-relative
+    #     slots once rsp moves (push/pop/call/...)
+    #
+    # a store to memory is not a register write: `mov [rsp + 8], rax` must not
+    # make rsp related.
+    #
+    # skip_vas: accesses already attributed to another check, passed over.
     skip_vas = skip_vas or set()
-    related = set(checked_regs)
+    related = set(checked_registers)
     related_slots: set[str] = set()
 
-    if insns_before and 'length' in insns_before[-1] \
-            and insns_before[-1]['va'] + insns_before[-1]['length'] == cmp_va:
-        for prev in reversed(insns_before):
-            if prev['mnem'] in _RSP_MOVERS or prev['mnem'] in COND_JUMPS or prev['mnem'] == 'jmp':
+    if instructions_before and 'length' in instructions_before[-1] \
+            and instructions_before[-1]['va'] + instructions_before[-1]['length'] == cmp_va:
+        for previous in reversed(instructions_before):
+            if previous['mnem'] in _RSP_MOVERS or previous['mnem'] in COND_JUMPS or previous['mnem'] == 'jmp':
                 break
-            parts = prev['operands'].split(',', 1)
+            parts = previous['operands'].split(',', 1)
             if len(parts) != 2 or '[' in parts[0]:
                 continue
-            if not extract_registers(parts[0]) & checked_regs:
+            if not extract_registers(parts[0]) & checked_registers:
                 continue
             # last write to the checked register before the cmp
-            if prev['mnem'] in ('mov', 'movzx', 'movsx'):
+            if previous['mnem'] in ('mov', 'movzx', 'movsx'):
                 slot = _stack_slot(extract_bracket_operand(parts[1]))
                 if slot:
                     related_slots.add(slot)
             break
 
-    for insn in insns_after:
-        mnem = insn['mnem']
-        ops = insn['operands']
+    for instruction in instructions_after:
+        mnemonic = instruction['mnem']
+        operands = instruction['operands']
 
-        if mnem in ('ret', 'ret_far', 'retn'):
+        if mnemonic in ('ret', 'ret_far', 'retn'):
             break
         # a memory operand in a cmp/test is a second comparison, not the guarded
         # access. counting it would let an unrelated later cmp pass.
-        if mnem in ('cmp', 'test'):
+        if mnemonic in ('cmp', 'test'):
             continue
 
-        mem_operand = extract_bracket_operand(ops)
-        if mem_operand is not None and insn['va'] not in skip_vas:
-            mem_regs = extract_registers(mem_operand)
+        memory_operand = extract_bracket_operand(operands)
+        if memory_operand is not None and instruction['va'] not in skip_vas:
+            memory_registers = extract_registers(memory_operand)
             # a bare stack slot is a variable, not an indexed access
-            if _stack_slot(mem_operand) is None and mem_regs & related:
-                return insn, mem_regs & related
+            if _stack_slot(memory_operand) is None and memory_registers & related:
+                return instruction, memory_registers & related
 
-        if mnem in _RSP_MOVERS:
-            related_slots = {sl for sl in related_slots if 'rsp' not in sl}
+        if mnemonic in _RSP_MOVERS:
+            related_slots = {related_slot for related_slot in related_slots if 'rsp' not in related_slot}
 
-        parts = ops.split(',', 1)
+        parts = operands.split(',', 1)
         if len(parts) != 2:
             continue
-        dst_text, src_text = parts
+        destination_text, source_text = parts
 
         # store: mov [slot], reg
-        if '[' in dst_text:
-            slot = _stack_slot(extract_bracket_operand(dst_text))
-            if slot and mnem == 'mov':
-                if extract_registers(src_text) & related:
+        if '[' in destination_text:
+            slot = _stack_slot(extract_bracket_operand(destination_text))
+            if slot and mnemonic == 'mov':
+                if extract_registers(source_text) & related:
                     related_slots.add(slot)
                 else:
                     related_slots.discard(slot)
             continue
 
-        dest_regs = extract_registers(dst_text)
-        src_slot = _stack_slot(extract_bracket_operand(src_text))
-        if src_slot is not None:
-            src_related = src_slot in related_slots
+        destination_registers = extract_registers(destination_text)
+        source_slot = _stack_slot(extract_bracket_operand(source_text))
+        if source_slot is not None:
+            source_related = source_slot in related_slots
         else:
-            src_related = bool(extract_registers(src_text) & related)
+            source_related = bool(extract_registers(source_text) & related)
 
-        if mnem in PROPAGATING_MNEMS:
-            if src_related:
-                related |= dest_regs
-            elif mnem in ('mov', 'lea', 'movzx', 'movsx'):
+        if mnemonic in PROPAGATING_MNEMS:
+            if source_related:
+                related |= destination_registers
+            elif mnemonic in ('mov', 'lea', 'movzx', 'movsx'):
                 # dest fully overwritten from unrelated sources
-                related -= dest_regs
+                related -= destination_registers
 
     return None, set()
 
 
-def axis_register_consistency(cmp_insn: Optional[dict],
-                               insns_linear: list[dict],
-                               insns_before: Optional[list[dict]] = None) -> AxisResult:
-    """
-    axis 5: the register used in the cmp, or a value derived from it, indexes a
-    memory access after the cmp. see trace_index_access for what "derived"
-    covers.
-    """
-    if cmp_insn is None:
+def axis_register_consistency(cmp_instruction: Optional[dict],
+                               instructions_linear: list[dict],
+                               instructions_before: Optional[list[dict]] = None) -> AxisResult:
+    # axis 5: the register used in the cmp, or a value derived from it, indexes a
+    # memory access after the cmp. see trace_index_access for what "derived"
+    # covers.
+    if cmp_instruction is None:
         return AxisResult('REGISTER_CONSISTENCY', None,
                           'skipped - cmp instruction not identified')
 
-    checked_regs = extract_registers(cmp_insn['operands'])
-    if not checked_regs:
+    checked_registers = extract_registers(cmp_instruction['operands'])
+    if not checked_registers:
         return AxisResult('REGISTER_CONSISTENCY', False,
-                          f"cannot parse register from: {cmp_insn['operands']}")
+                          f"cannot parse register from: {cmp_instruction['operands']}")
 
-    insn, hit = trace_index_access(checked_regs, cmp_insn['va'],
-                                   insns_linear[1:], insns_before)
-    if insn is not None:
+    instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
+                                   instructions_linear[1:], instructions_before)
+    if instruction is not None:
         return AxisResult('REGISTER_CONSISTENCY', True,
-            f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_regs))}) "
-            f"used in '{insn['mnem']} {insn['operands']}' @ {hex(insn['va'])}")
+            f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_registers))}) "
+            f"used in '{instruction['mnem']} {instruction['operands']}' @ {hex(instruction['va'])}")
 
-    checked_str = '/'.join(sorted(checked_regs))
+    checked_str = '/'.join(sorted(checked_registers))
     return AxisResult('REGISTER_CONSISTENCY', False,
                       f"{checked_str} not found (directly or via propagation) "
                       f"in nearby memory accesses after cmp")
 
 
-def find_frame_setup_backward(data: bytes, file_off: int, seg_off: int,
-                               cs, window: int = 4096):
-    """
-    find the function's `sub rsp, N` by scanning back a bounded window from
-    file_off, instead of forward from the start of the segment.
+def find_frame_setup_backward(data: bytes, file_offset: int, segment_offset: int,
+                               disassembler, window: int = 4096):
+    # find the function's `sub rsp, N` by scanning back a bounded window from
+    # file_offset, instead of forward from the start of the segment.
+    #
+    # segment-start scanning misaligns anywhere in a long stretch of unrelated
+    # code, and one early bad byte cascades - including a stray 0xc3 that looks
+    # like a ret and resets frame tracking before the real function starts.
+    #
+    # instead every candidate start in the window is disassembled forward, and only
+    # one whose stream lands exactly on file_offset is trusted (the self-alignment
+    # check real disassemblers use without symbols). among those, prefer one
+    # preceded by a ret, else the earliest.
+    search_start = max(segment_offset, file_offset - window)
 
-    segment-start scanning misaligns anywhere in a long stretch of unrelated
-    code, and one early bad byte cascades - including a stray 0xc3 that looks
-    like a ret and resets frame tracking before the real function starts.
-
-    instead every candidate start in the window is disassembled forward, and only
-    one whose stream lands exactly on file_off is trusted (the self-alignment
-    check real disassemblers use without symbols). among those, prefer one
-    preceded by a ret, else the earliest.
-    """
-    search_start = max(seg_off, file_off - window)
-
-    aligned_candidates = []  # (start, trimmed_insns)
-    for start in range(search_start, file_off):
-        chunk = data[start: file_off + 16]
-        insns = list(cs.disasm(chunk, start))
-        if any(insn.address + insn.size == file_off for insn in insns):
-            trimmed = [i for i in insns if i.address < file_off]
+    aligned_candidates = []  # (start, trimmed_instructions)
+    for start in range(search_start, file_offset):
+        chunk = data[start: file_offset + 16]
+        instructions = list(disassembler.disasm(chunk, start))
+        if any(instruction.address + instruction.size == file_offset for instruction in instructions):
+            trimmed = [i for i in instructions if i.address < file_offset]
             aligned_candidates.append((start, trimmed))
 
     if not aligned_candidates:
         return None, None
 
     # prefer a candidate sitting just after a ret - a real function boundary
-    def has_leading_ret(start, trimmed):
-        pre_chunk = data[max(seg_off, start - 16): start]
-        pre_insns = list(cs.disasm(pre_chunk, max(seg_off, start - 16)))
-        return bool(pre_insns) and pre_insns[-1].mnemonic == 'ret'
+    def has_leading_return(start, trimmed):
+        pre_chunk = data[max(segment_offset, start - 16): start]
+        pre_instructions = list(disassembler.disasm(pre_chunk, max(segment_offset, start - 16)))
+        return bool(pre_instructions) and pre_instructions[-1].mnemonic == 'ret'
 
-    boundary_candidates = [c for c in aligned_candidates if has_leading_ret(*c)]
-    chosen = min(boundary_candidates or aligned_candidates, key=lambda c: c[0])
-    _, trimmed_insns = chosen
+    boundary_candidates = [candidate for candidate in aligned_candidates if has_leading_return(*candidate)]
+    chosen = min(boundary_candidates or aligned_candidates, key=lambda candidate: candidate[0])
+    _, trimmed_instructions = chosen
 
     last_sub_rsp = None
     last_sub_rsp_va = None
-    for insn in trimmed_insns:
-        if insn.mnemonic == 'sub' and insn.op_str.startswith('rsp,'):
-            last_sub_rsp = insn.op_str
-            last_sub_rsp_va = insn.address
-        if insn.mnemonic == 'lea' and insn.op_str.startswith('rsp,') and '-' in insn.op_str:
-            last_sub_rsp = insn.op_str
-            last_sub_rsp_va = insn.address
+    for instruction in trimmed_instructions:
+        if instruction.mnemonic == 'sub' and instruction.op_str.startswith('rsp,'):
+            last_sub_rsp = instruction.op_str
+            last_sub_rsp_va = instruction.address
+        if instruction.mnemonic == 'lea' and instruction.op_str.startswith('rsp,') and '-' in instruction.op_str:
+            last_sub_rsp = instruction.op_str
+            last_sub_rsp_va = instruction.address
 
     return last_sub_rsp, last_sub_rsp_va
 
 
 def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
-                           segs: list) -> dict[int, Optional[int]]:
+                           segments: list) -> dict[int, Optional[int]]:
     import capstone
-    CS = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    CS.detail = False
+    DISASSEMBLER = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    DISASSEMBLER.detail = False
     data = Path(binary_path).read_bytes()
     result = {}
-    for file_off in file_offsets:
-        seg = next(((so, sv, ss) for so, sv, ss in segs
-                    if so <= file_off < so + ss), None)
-        if seg is None:
-            result[file_off] = None
+    for file_offset in file_offsets:
+        segment = next(((candidate_offset, candidate_va, candidate_size) for candidate_offset, candidate_va, candidate_size in segments
+                    if candidate_offset <= file_offset < candidate_offset + candidate_size), None)
+        if segment is None:
+            result[file_offset] = None
             continue
-        seg_off, seg_va, seg_size = seg
+        segment_offset, segment_va, segment_size = segment
 
-        last_sub_rsp, last_sub_rsp_off = find_frame_setup_backward(
-            data, file_off, seg_off, CS)
+        last_sub_rsp, last_sub_rsp_offset = find_frame_setup_backward(
+            data, file_offset, segment_offset, DISASSEMBLER)
         # this returns a file offset; convert to va, since everything below
         # (including va_to_file) works in va units
-        last_sub_rsp_va = file_to_va(segs, last_sub_rsp_off) if last_sub_rsp_off is not None else None
+        last_sub_rsp_va = file_to_va(segments, last_sub_rsp_offset) if last_sub_rsp_offset is not None else None
 
         frame_size = None
         if last_sub_rsp:
-            imm = last_sub_rsp.split(',', 1)[1].strip()
+            immediate = last_sub_rsp.split(',', 1)[1].strip()
             try:
-                frame_size = int(imm, 16) if imm.startswith('0x') else int(imm)
+                frame_size = int(immediate, 16) if immediate.startswith('0x') else int(immediate)
             except ValueError:
                 pass
         if last_sub_rsp_va:
             print(f"    frame @ {hex(last_sub_rsp_va)}: {last_sub_rsp} -> {frame_size}")
-            # Scan forward from sub rsp to find matching add rsp and collect all insns
+            # scan forward from sub rsp to find matching add rsp and collect all instructions
             scan_va = last_sub_rsp_va + 7  # sub rsp is 7 bytes
             add_found = None
             add_va = None
-            frame_insns = []
-            for insn in CS.disasm(data[va_to_file(segs, scan_va) or 0:
-                                       va_to_file(segs, scan_va) + 8000], scan_va):
-                frame_insns.append(insn)
-                if insn.mnemonic == 'ret':
+            frame_instructions = []
+            for instruction in DISASSEMBLER.disasm(data[va_to_file(segments, scan_va) or 0:
+                                       va_to_file(segments, scan_va) + 8000], scan_va):
+                frame_instructions.append(instruction)
+                if instruction.mnemonic == 'ret':
                     break
-                if insn.mnemonic == 'add' and insn.op_str.startswith('rsp,'):
-                    add_found = insn.op_str
-                    add_va = insn.address
+                if instruction.mnemonic == 'add' and instruction.op_str.startswith('rsp,'):
+                    add_found = instruction.op_str
+                    add_va = instruction.address
                     break
             
-            # Print full frame disassembly if frame was successfully found
+            # print full frame disassembly if frame was successfully found
             if frame_size is not None:
                 print(f"    --- Full frame disassembly [0x{frame_size:x} bytes] ---")
                 print(f"    {hex(last_sub_rsp_va)}  sub rsp, {hex(frame_size)}")
-                for insn in frame_insns[:200]:  # Limit to first 200 instructions (print only)
-                    print(f"    {hex(insn.address)}  {insn.mnemonic} {insn.op_str}")
-                    if insn.mnemonic == 'add' and insn.op_str.startswith('rsp,'):
+                for instruction in frame_instructions[:200]:  # limit to first 200 instructions (print only)
+                    print(f"    {hex(instruction.address)}  {instruction.mnemonic} {instruction.op_str}")
+                    if instruction.mnemonic == 'add' and instruction.op_str.startswith('rsp,'):
                         break
                 print(f"    --- end of frame ---")
             
             if add_found:
-                add_imm = add_found.split(',', 1)[1].strip()
+                add_immediate = add_found.split(',', 1)[1].strip()
                 try:
-                    add_val = int(add_imm, 16) if add_imm.startswith('0x') else int(add_imm)
-                    match = add_val == frame_size
+                    add_value = int(add_immediate, 16) if add_immediate.startswith('0x') else int(add_immediate)
+                    match = add_value == frame_size
                     print(f"    epilogue @ {hex(add_va)}: {add_found} -> "
-                          f"{'MATCH' if match else f'MISMATCH (sub={frame_size} add={add_val})'}")
+                          f"{'MATCH' if match else f'MISMATCH (sub={frame_size} add={add_value})'}")
                 except ValueError:
                     print(f"    epilogue: could not parse {add_found}")
             else:
                 print(f"    epilogue: no add rsp found before ret")
-        result[file_off] = frame_size
+        result[file_offset] = frame_size
     return result
 
 
-def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
-                           insns_fwd: list[dict],
+def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
+                           instructions_forward: list[dict],
                            frame_size: Optional[int] = None,
-                           dr_regs: dict = None,
-                           jump_mnem: str = '',
+                           dr_registers: dict = None,
+                           jump_mnemonic: str = '',
                            alloc_table: dict = None) -> AxisResult:
-    """Axis 6: scale * bound fits within the allocation or stack frame."""
-    if cmp_insn is None:
+    # axis 6: scale * bound fits within the allocation or stack frame.
+    if cmp_instruction is None:
         return AxisResult('STRIDE_CONTAINED', None,
                           'skipped - cmp instruction not identified')
 
-    ops = cmp_insn['operands'].lower()
-    m = re.search(r'0x([0-9a-f]+)', ops)
-    bound = int(m.group(1), 16) if m else None
+    operands = cmp_instruction['operands'].lower()
+    match = re.search(r'0x([0-9a-f]+)', operands)
+    bound = int(match.group(1), 16) if match else None
     if bound is None:
-        m = re.search(r',\s*(\d+)$', ops)
-        bound = int(m.group(1)) if m else None
-    if bound is None and dr_regs:
-        m = re.search(r',\s*([a-z0-9]+)$', ops)
-        if m:
-            bound = dr_regs.get(m.group(1))
+        match = re.search(r',\s*(\d+)$', operands)
+        bound = int(match.group(1)) if match else None
+    if bound is None and dr_registers:
+        match = re.search(r',\s*([a-z0-9]+)$', operands)
+        if match:
+            bound = dr_registers.get(match.group(1))
     if bound is None:
         return AxisResult('STRIDE_CONTAINED', None,
                           'skipped - no bound available (cmp reg,reg without DR log)')
-    if jump_mnem in ('ja', 'jnbe'):
+    if jump_mnemonic in ('ja', 'jnbe'):
         bound += 1
 
     scale = None
     access_va = None
-    ops_lower = ''
+    operands_lower = ''
     
-    # Find scale first: look for explicit scaling (scale*...)
-    for insn in insns_fwd[1:]:
-        m = re.search(r'\*(0x[0-9a-fA-F]+|\d+)', insn['operands'])
-        if m:
-            raw = m.group(1)
-            s = int(raw, 16) if raw.startswith('0x') else int(raw)
-            if s > 0:
-                scale = s
-                access_va = insn['va']
+    # find scale first: look for explicit scaling (scale*...)
+    for instruction in instructions_forward[1:]:
+        match = re.search(r'\*(0x[0-9a-fA-F]+|\d+)', instruction['operands'])
+        if match:
+            raw = match.group(1)
+            scale_value = int(raw, 16) if raw.startswith('0x') else int(raw)
+            if scale_value > 0:
+                scale = scale_value
+                access_va = instruction['va']
                 break
     
-    # If no explicit scale found, look for unscaled (scale=1) indexed access
-    # Must have: cmp register in a memory index position (between [ and ])
+    # if no explicit scale found, look for unscaled (scale=1) indexed access
+    # must have: cmp register in a memory index position (between [ and ])
     if scale is None:
-        reg_match = re.search(r'\b(r[a-z0-9]+|e[a-z]+)\b', cmp_insn['operands'].lower())
-        if reg_match:
-            reg = reg_match.group(1)
-            for insn in insns_fwd[1:]:
-                # Look for the cmp register used as an index within [...] 
-                ops_lower = insn['operands'].lower()
-                if '[' in ops_lower and '*' not in ops_lower:
-                    # Check if cmp_reg appears inside brackets as an index (e.g., [base + reg] or [reg + ...])
-                    # This matches [rax + rcx] or [rcx + ...] patterns
-                    if re.search(rf'\[\s*[a-z0-9]+\s*\+\s*{reg}\b', ops_lower) or \
-                       re.search(rf'\[\s*{reg}\s*\+', ops_lower):
-                        # Found: cmp register is used as an index in memory access
+        register_match = re.search(r'\b(r[a-z0-9]+|e[a-z]+)\b', cmp_instruction['operands'].lower())
+        if register_match:
+            register = register_match.group(1)
+            for instruction in instructions_forward[1:]:
+                # look for the cmp register used as an index within [...] 
+                operands_lower = instruction['operands'].lower()
+                if '[' in operands_lower and '*' not in operands_lower:
+                    # check if cmp_register appears inside brackets as an index (e.g., [base + reg] or [reg + ...])
+                    # this matches [rax + rcx] or [rcx + ...] patterns
+                    if re.search(rf'\[\s*[a-z0-9]+\s*\+\s*{register}\b', operands_lower) or \
+                       re.search(rf'\[\s*{register}\s*\+', operands_lower):
+                        # found: cmp register is used as an index in memory access
                         scale = 1
-                        access_va = insn['va']
+                        access_va = instruction['va']
                         break
 
     if scale is None:
@@ -1022,22 +1011,22 @@ def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
                           'skipped - no indexed access found after cmp')
 
     total = scale * bound
-    access_insn = next((i for i in insns_fwd[1:] if i['va'] == access_va), None)
+    access_instruction = next((i for i in instructions_forward[1:] if i['va'] == access_va), None)
     
     # is the base of [...] rsp or rbp? only the base counts - [rax + rcx] with
     # rcx loaded from the stack is not a stack access
     is_stack = False
-    if access_insn:
-        ops_lower = access_insn['operands'].lower()
-        # Look for [rsp...] or [rbp...] patterns - the base must be rsp or rbp
-        base_m = re.search(r'\[([a-z0-9]+)', ops_lower)
+    if access_instruction:
+        operands_lower = access_instruction['operands'].lower()
+        # look for [rsp...] or [rbp...] patterns - the base must be rsp or rbp
+        base_m = re.search(r'\[([a-z0-9]+)', operands_lower)
         if base_m:
-            base_reg = base_m.group(1)
-            is_stack = base_reg in ('rsp', 'rbp')
-            print(f"[DBG] STRIDE: access_insn @ {hex(access_insn['va'])}: {access_insn['operands']}")
-            print(f"[DBG] STRIDE: base_reg={base_reg}, is_stack={is_stack}")
+            base_register = base_m.group(1)
+            is_stack = base_register in ('rsp', 'rbp')
+            print(f"[DBG] STRIDE: access_insn @ {hex(access_instruction['va'])}: {access_instruction['operands']}")
+            print(f"[DBG] STRIDE: base_reg={base_register}, is_stack={is_stack}")
         else:
-            print(f"[DBG] STRIDE: access_insn @ {hex(access_insn['va'])}: {access_insn['operands']} - NO BASE REG FOUND")
+            print(f"[DBG] STRIDE: access_insn @ {hex(access_instruction['va'])}: {access_instruction['operands']} - NO BASE REG FOUND")
     else:
         print(f"[DBG] STRIDE: no access_insn found at va={hex(access_va) if access_va else 'None'}")
 
@@ -1049,18 +1038,18 @@ def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
         if total > 1 << 20:
             return AxisResult('STRIDE_CONTAINED', False,
                               f"scale={scale} * bound={bound} = {total} exceeds 1MB")
-        if alloc_table and dr_regs and access_insn:
-            base_m = re.search(r'\[([a-z0-9]+)', access_insn['operands'].lower())
+        if alloc_table and dr_registers and access_instruction:
+            base_m = re.search(r'\[([a-z0-9]+)', access_instruction['operands'].lower())
             if base_m:
-                base_reg = base_m.group(1)
-                base_ptr = dr_regs.get(base_reg)
-                if base_ptr and base_ptr in alloc_table:
-                    alloc_size = alloc_table[base_ptr]
-                    cmp_regs = re.findall(r'\b(r[a-z0-9]+|e[a-z]+)\b',
-                                          cmp_insn['operands'].lower())
-                    cmp_vals = [dr_regs[r] for r in cmp_regs if r in dr_regs]
-                    if cmp_vals:
-                        real_bound = min(cmp_vals)
+                base_register = base_m.group(1)
+                base_pointer = dr_registers.get(base_register)
+                if base_pointer and base_pointer in alloc_table:
+                    alloc_size = alloc_table[base_pointer]
+                    cmp_registers = re.findall(r'\b(r[a-z0-9]+|e[a-z]+)\b',
+                                          cmp_instruction['operands'].lower())
+                    cmp_values = [dr_registers[checked_register] for checked_register in cmp_registers if checked_register in dr_registers]
+                    if cmp_values:
+                        real_bound = min(cmp_values)
                         max_reach  = real_bound * scale
                         passed     = max_reach <= alloc_size
                         return AxisResult('STRIDE_CONTAINED', passed,
@@ -1074,38 +1063,38 @@ def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
                           f"skipped - scale={scale}*bound={bound}={total} but frame size unknown")
 
     base_offset = 0
-    if access_insn:
-        ops_a = access_insn['operands'].lower()
+    if access_instruction:
+        access_operands = access_instruction['operands'].lower()
         if scale == 1:
-            disp_m = re.search(r'\+\s*(0x[0-9a-f]+|\d+)\s*\]', ops_a)
-            if disp_m:
-                raw = disp_m.group(1)
+            displacement_match = re.search(r'\+\s*(0x[0-9a-f]+|\d+)\s*\]', access_operands)
+            if displacement_match:
+                raw = displacement_match.group(1)
                 base_offset = int(raw, 16) if raw.startswith('0x') else int(raw)
         else:
-            m = re.search(r'\*(?:0x[0-9a-f]+|\d+)\s*([+-])\s*(0x[0-9a-f]+|\d+)', ops_a)
-            if m:
-                raw = m.group(2)
-                disp = int(raw, 16) if raw.startswith('0x') else int(raw)
-                base_offset = disp if m.group(1) == '+' else -disp
-            dst_m = re.match(r'([a-z0-9]+),', ops_a)
-            if dst_m:
-                dst_reg = dst_m.group(1)
-                acc_idx = next((j for j, i in enumerate(insns_fwd)
+            match = re.search(r'\*(?:0x[0-9a-f]+|\d+)\s*([+-])\s*(0x[0-9a-f]+|\d+)', access_operands)
+            if match:
+                raw = match.group(2)
+                displacement = int(raw, 16) if raw.startswith('0x') else int(raw)
+                base_offset = displacement if match.group(1) == '+' else -displacement
+            destination_match = re.match(r'([a-z0-9]+),', access_operands)
+            if destination_match:
+                destination_register = destination_match.group(1)
+                access_index = next((j for j, i in enumerate(instructions_forward)
                                 if i['va'] == access_va), None)
-                if acc_idx is not None:
-                    for follow in insns_fwd[acc_idx+1: acc_idx+4]:
+                if access_index is not None:
+                    for follow in instructions_forward[access_index+1: access_index+4]:
                         fops = follow['operands'].lower()
-                        if follow['mnem'] == 'add' and fops.startswith(dst_reg + ','):
-                            imm = fops.split(',', 1)[1].strip()
+                        if follow['mnem'] == 'add' and fops.startswith(destination_register + ','):
+                            immediate = fops.split(',', 1)[1].strip()
                             try:
-                                base_offset += int(imm, 16) if imm.startswith('0x') else int(imm)
+                                base_offset += int(immediate, 16) if immediate.startswith('0x') else int(immediate)
                             except ValueError:
                                 pass
                             break
-                        elif follow['mnem'] == 'sub' and fops.startswith(dst_reg + ','):
-                            imm = fops.split(',', 1)[1].strip()
+                        elif follow['mnem'] == 'sub' and fops.startswith(destination_register + ','):
+                            immediate = fops.split(',', 1)[1].strip()
                             try:
-                                base_offset -= int(imm, 16) if imm.startswith('0x') else int(imm)
+                                base_offset -= int(immediate, 16) if immediate.startswith('0x') else int(immediate)
                             except ValueError:
                                 pass
                             break
@@ -1125,114 +1114,114 @@ def axis_stride_contained(cmp_insn: Optional[dict], cmp_va: int,
     #        locals, which run from rsp+0 to rsp+frame_size, so the limit is
     #        frame_size. above that are the saved registers and return address.
     # (a push after the prologue moves rsp down and loosens this slightly.)
-    limit = frame_size if base_reg == 'rsp' else 0
-    limit_desc = f"frame_size={frame_size} (rsp-based)" if base_reg == 'rsp' else "0 (rbp-based)"
+    limit = frame_size if base_register == 'rsp' else 0
+    limit_description = f"frame_size={frame_size} (rsp-based)" if base_register == 'rsp' else "0 (rbp-based)"
     reach_high = max(base_offset, end_offset)
     passed = reach_high <= limit
     if passed:
         return AxisResult('STRIDE_CONTAINED', True,
             f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-            f"max_reach={reach_high} <= {limit_desc} @ {hex(access_va)}")
+            f"max_reach={reach_high} <= {limit_description} @ {hex(access_va)}")
     return AxisResult('STRIDE_CONTAINED', False,
         f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-        f"max_reach={reach_high} EXCEEDS {limit_desc} (crosses into saved regs/caller frame) @ {hex(access_va)}")
+        f"max_reach={reach_high} EXCEEDS {limit_description} (crosses into saved regs/caller frame) @ {hex(access_va)}")
 
 
 
-def check_address(r2, file_off: int, segs: list,
+def check_address(r2, file_offset: int, segments: list,
                   panic_va: Optional[int],
                   frame_size: Optional[int] = None,
-                  dr_regs: dict = None,
+                  dr_registers: dict = None,
                   alloc_table: dict = None,
-                  panic_file_off: int = None,
+                  panic_file_offset: int = None,
                   panic_pattern: str = None,
                   binary_data: bytes = None,
                   got_resolutions: dict = None,
                   _redirect_depth: int = 0) -> CheckResult:
-    """Run all axes for a single cmp address (file offset)."""
-    cmp_va = file_to_va(segs, file_off)
+    # run all axes for a single cmp address (file offset).
+    cmp_va = file_to_va(segments, file_offset)
     if cmp_va is None:
-        return CheckResult(file_off, 'UNRESOLVABLE',
+        return CheckResult(file_offset, 'UNRESOLVABLE',
             [AxisResult('ALL', False, "cannot convert file offset to VA")])
 
-    insns_fwd   = _follow_jumps(r2, cmp_va)
-    insns_linear = r2_disasm(r2, cmp_va, 15)
-    insns_bwd   = r2_disasm_back(r2, cmp_va, 10)
+    instructions_forward   = _follow_jumps(r2, cmp_va)
+    instructions_linear = r2_disassemble(r2, cmp_va, 15)
+    instructions_backward   = r2_disassemble_back(r2, cmp_va, 10)
 
-    if not insns_fwd:
+    if not instructions_forward:
         return CheckResult(cmp_va, 'UNRESOLVABLE',
             [AxisResult('ALL', False, "disassembly failed")])
 
-    # Build disasm context
+    # build disassembly context
     context = []
-    for insn in insns_bwd[-5:]:
-        context.append(f"  {hex(insn['va'])}  {insn['mnem']} {insn['operands']}")
-    for i, insn in enumerate(r2_disasm(r2, cmp_va, 12)[:11]):
+    for instruction in instructions_backward[-5:]:
+        context.append(f"  {hex(instruction['va'])}  {instruction['mnem']} {instruction['operands']}")
+    for i, instruction in enumerate(r2_disassemble(r2, cmp_va, 12)[:11]):
         marker = ">>>" if i == 0 else "   "
-        context.append(f"{marker} {hex(insn['va'])}  {insn['mnem']} {insn['operands']}")
+        context.append(f"{marker} {hex(instruction['va'])}  {instruction['mnem']} {instruction['operands']}")
 
-    cmp_insn = insns_fwd[0] if insns_fwd[0]['mnem'] in ('cmp', 'test', 'sub') else None
-    if cmp_insn is not None:
-        log_disasm('axis_checker', _CURRENT_BINARY_PATH, 'cmp',
-                   cmp_insn['va'], cmp_insn['mnem'], cmp_insn['operands'])
+    cmp_instruction = instructions_forward[0] if instructions_forward[0]['mnem'] in ('cmp', 'test', 'sub') else None
+    if cmp_instruction is not None:
+        log_disassembly('axis_checker', _CURRENT_BINARY_PATH, 'cmp',
+                   cmp_instruction['va'], cmp_instruction['mnem'], cmp_instruction['operands'])
 
     # first instruction after the cmp that indexes memory with the cmp register;
     # axis_panic_target uses it to stop following paths back into normal code
     access_va = None
-    cmp_insn_tmp = insns_fwd[0] if insns_fwd and insns_fwd[0]['mnem'] in ('cmp','test','sub') else None
-    if cmp_insn_tmp:
-        reg_m = re.search(r'\b(r[a-z0-9]+|e[a-z]+)\b', cmp_insn_tmp['operands'].lower())
-        cmp_reg = reg_m.group(1) if reg_m else None
-        for insn in insns_fwd[1:]:
-            if '[' in insn['operands']:
-                ops_l = insn['operands'].lower()
-                if cmp_reg and (re.search(rf'{cmp_reg}\s*\*', ops_l) or
-                                re.search(rf'\+\s*{cmp_reg}\b', ops_l)):
-                    access_va = insn['va']
+    cmp_candidate = instructions_forward[0] if instructions_forward and instructions_forward[0]['mnem'] in ('cmp','test','sub') else None
+    if cmp_candidate:
+        register_match = re.search(r'\b(r[a-z0-9]+|e[a-z]+)\b', cmp_candidate['operands'].lower())
+        cmp_register = register_match.group(1) if register_match else None
+        for instruction in instructions_forward[1:]:
+            if '[' in instruction['operands']:
+                operands_lower = instruction['operands'].lower()
+                if cmp_register and (re.search(rf'{cmp_register}\s*\*', operands_lower) or
+                                re.search(rf'\+\s*{cmp_register}\b', operands_lower)):
+                    access_va = instruction['va']
                     break
-            if insn['mnem'] in COND_JUMPS:
+            if instruction['mnem'] in COND_JUMPS:
                 break
         # not found before the jump, so look on the fall-through path just after
         # it - the usual place for the guarded access
-        if access_va is None and cmp_reg:
-            jump_candidate = _find_jump(insns_fwd)
+        if access_va is None and cmp_register:
+            jump_candidate = _find_jump(instructions_forward)
             if jump_candidate:
                 fall_through_va = jump_candidate['va'] + jump_candidate['length']
-                for insn in r2_disasm(r2, fall_through_va, 5):
-                    if '[' in insn['operands']:
-                        ops_l = insn['operands'].lower()
-                        if (re.search(rf'{cmp_reg}\s*\*', ops_l) or
-                                re.search(rf'\+\s*{cmp_reg}\b', ops_l)):
-                            access_va = insn['va']
-                            break    # Run axes in order - each is self-sufficient
+                for instruction in r2_disassemble(r2, fall_through_va, 5):
+                    if '[' in instruction['operands']:
+                        operands_lower = instruction['operands'].lower()
+                        if (re.search(rf'{cmp_register}\s*\*', operands_lower) or
+                                re.search(rf'\+\s*{cmp_register}\b', operands_lower)):
+                            access_va = instruction['va']
+                            break    # run axes in order - each is self-sufficient
 
     if access_va is not None:
-        _access_insn = next((i for i in insns_fwd if i['va'] == access_va), None)
-        if _access_insn is None:
-            _access_insn = next(iter(r2_disasm(r2, access_va, 1)), None)
-        if _access_insn is not None:
-            log_disasm('axis_checker', _CURRENT_BINARY_PATH, 'access',
-                       access_va, _access_insn['mnem'], _access_insn['operands'])
+        _access_instruction = next((i for i in instructions_forward if i['va'] == access_va), None)
+        if _access_instruction is None:
+            _access_instruction = next(iter(r2_disassemble(r2, access_va, 1)), None)
+        if _access_instruction is not None:
+            log_disassembly('axis_checker', _CURRENT_BINARY_PATH, 'access',
+                       access_va, _access_instruction['mnem'], _access_instruction['operands'])
 
-    ax0 = axis_sink_integrity(binary_data, panic_file_off, panic_pattern)
-    ax1 = axis_panic_target(r2, insns_fwd, panic_va,
-                            panic_file_off=panic_file_off,
+    ax0 = axis_sink_integrity(binary_data, panic_file_offset, panic_pattern)
+    ax1 = axis_panic_target(r2, instructions_forward, panic_va,
+                            panic_file_offset=panic_file_offset,
                             got_resolutions=got_resolutions,
                             access_va=access_va)
-    ax2 = axis_branch_coupled(insns_fwd)
+    ax2 = axis_branch_coupled(instructions_forward)
 
     # flag_integrity also hands back the jump, for axis 4
-    ax3, jump_insn = axis_flag_integrity(insns_fwd)
-    ax4 = axis_unsigned_condition(jump_insn)
+    ax3, jump_instruction = axis_flag_integrity(instructions_forward)
+    ax4 = axis_unsigned_condition(jump_instruction)
 
-    ax5 = axis_register_consistency(cmp_insn, insns_linear, insns_bwd)
+    ax5 = axis_register_consistency(cmp_instruction, instructions_linear, instructions_backward)
 
     # ja/jnbe accept the bound itself, so stride needs to know which
-    jump_mnem = jump_insn['mnem'] if jump_insn else ''
-    ax6 = axis_stride_contained(cmp_insn, cmp_va, insns_linear,
+    jump_mnemonic = jump_instruction['mnem'] if jump_instruction else ''
+    ax6 = axis_stride_contained(cmp_instruction, cmp_va, instructions_linear,
                                 frame_size=frame_size,
-                                dr_regs=dr_regs,
-                                jump_mnem=jump_mnem,
+                                dr_registers=dr_registers,
+                                jump_mnemonic=jump_mnemonic,
                                 alloc_table=alloc_table)
 
     axes = [ax0, ax1, ax2, ax3, ax4, ax5, ax6]
@@ -1243,19 +1232,19 @@ def check_address(r2, file_off: int, segs: list,
     # secondary action: everything above is unchanged, and for every variant but
     # a redirect this block never runs.
     #
-    # when insns_fwd[0] is a plain jmp, _follow_jumps follows it but then stops at
+    # when instructions_forward[0] is a plain jmp, _follow_jumps follows it but then stops at
     # the first cmp it meets, so this call never sees that cmp's own jump. a fresh
     # check rooted at the jmp's target has no leading jmp to trip the guard and
     # sees the redirect's real structure. one hop only; the verdict is attached as
     # extra information, not merged into the primary axes.
-    if (_redirect_depth == 0 and insns_fwd[0]['mnem'] == 'jmp'
-            and insns_fwd[0].get('jump') is not None):
-        target_va = insns_fwd[0]['jump']
-        target_file_off = va_to_file(segs, target_va)
-        if target_file_off is not None and target_file_off != file_off:
+    if (_redirect_depth == 0 and instructions_forward[0]['mnem'] == 'jmp'
+            and instructions_forward[0].get('jump') is not None):
+        target_va = instructions_forward[0]['jump']
+        target_file_offset = va_to_file(segments, target_va)
+        if target_file_offset is not None and target_file_offset != file_offset:
             result.redirect_followup = check_address(
-                r2, target_file_off, segs, panic_va, frame_size,
-                dr_regs, alloc_table, panic_file_off, panic_pattern,
+                r2, target_file_offset, segments, panic_va, frame_size,
+                dr_registers, alloc_table, panic_file_offset, panic_pattern,
                 binary_data, got_resolutions, _redirect_depth=_redirect_depth + 1)
 
             # promote only on TARGET_HIJACKED. any other followup verdict leaves
@@ -1269,16 +1258,16 @@ def check_address(r2, file_off: int, segs: list,
 
 
 def load_addresses(path: str) -> list[int]:
-    addrs = []
+    addresses = []
     for line in Path(path).read_text().splitlines():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
         try:
-            addrs.append(int(line, 16) if line.startswith('0x') else int(line))
+            addresses.append(int(line, 16) if line.startswith('0x') else int(line))
         except ValueError:
             print(f"  [WARN] skipping unparseable address: {line}")
-    return addrs
+    return addresses
 
 
 def main():
@@ -1290,7 +1279,7 @@ def main():
     parser.add_argument('load_base', nargs='?', default=None)
     parser.add_argument('--dr-log',         default=None)
     parser.add_argument('--hit-index',      default=None, type=int)
-    parser.add_argument('--panic-file-off', default=None, type=lambda x: int(x, 16),
+    parser.add_argument('--panic-file-off', default=None, type=lambda text: int(text, 16),
                         help='Override panic_bounds_check file offset (hex)')
     parser.add_argument('--json',           action='store_true')
     parser.add_argument('--out',            default=None)
@@ -1299,46 +1288,46 @@ def main():
     binary_path   = args.binary
     global _CURRENT_BINARY_PATH
     _CURRENT_BINARY_PATH = binary_path
-    addrs_path    = args.cmp_addrs_file
+    addresses_path    = args.cmp_addrs_file
     patterns_path = args.patterns_json
     load_base_arg = int(args.load_base, 16) if args.load_base else None
 
     data = Path(binary_path).read_bytes()
-    segs = build_elf_segments(data)
+    segments = build_elf_segments(data)
 
-    # Load addresses before panic locator so they exist in all code paths
-    raw_addrs = load_addresses(addrs_path)
+    # load addresses before panic locator so they exist in all code paths
+    raw_addresses = load_addresses(addresses_path)
     file_offsets = []
-    for addr in raw_addrs:
+    for address in raw_addresses:
         if load_base_arg is not None:
-            fo = runtime_va_to_file(segs, load_base_arg, addr)
-            if fo is None:
-                print(f"  [WARN] {hex(addr)} could not be converted to file offset")
+            file_offset = runtime_va_to_file(segments, load_base_arg, address)
+            if file_offset is None:
+                print(f"  [WARN] {hex(address)} could not be converted to file offset")
                 continue
-            file_offsets.append(fo)
+            file_offsets.append(file_offset)
         else:
-            file_offsets.append(addr)
+            file_offsets.append(address)
 
     print(f"[INFO] Checking {len(file_offsets)} address(es)\n")
 
     locator = PanicLocator(binary_path, patterns_path)
     chains  = locator.locate()
-    panic_chain = next((c for c in chains if 'panic_bounds_check' in c.functions), None)
+    panic_chain = next((chain for chain in chains if 'panic_bounds_check' in chain.functions), None)
 
     if panic_chain is None:
         if args.panic_file_off:
             print(f"[WARN] Could not locate panic_bounds_check - using override @ {hex(args.panic_file_off)}")
-            panic_file_off = args.panic_file_off
-            panic_va       = file_to_va(segs, panic_file_off)
+            panic_file_offset = args.panic_file_off
+            panic_va       = file_to_va(segments, panic_file_offset)
             panic_pattern  = None
         else:
             print("[WARN] Could not locate panic_bounds_check - sink corrupted or absent")
             results_out = [
-                {'addr': hex(fo), 'verdict': 'SINK_CORRUPTED',
+                {'addr': hex(file_offset), 'verdict': 'SINK_CORRUPTED',
                  'axes': [{'axis': 'SINK_INTEGRITY', 'passed': False,
                             'detail': 'panic_bounds_check could not be located'}],
                  'disasm_context': []}
-                for fo in file_offsets
+                for file_offset in file_offsets
             ]
             output = {
                 'binary': binary_path,
@@ -1350,32 +1339,32 @@ def main():
                 Path(args.out).write_text(json.dumps(output, indent=2))
                 print(f"[INFO] Results written to {args.out}")
             if not args.json and not args.out:
-                for fo in file_offsets:
-                    print(f"CHECK @ {hex(fo)}  [SINK_CORRUPTED]")
+                for file_offset in file_offsets:
+                    print(f"CHECK @ {hex(file_offset)}  [SINK_CORRUPTED]")
                     print("  [FAIL] SINK_INTEGRITY: panic_bounds_check could not be located")
             sys.exit(0)
     else:
-        panic_file_off = panic_chain.functions['panic_bounds_check'].addr
-        panic_va       = file_to_va(segs, panic_file_off)
+        panic_file_offset = panic_chain.functions['panic_bounds_check'].address
+        panic_va       = file_to_va(segments, panic_file_offset)
         panic_pattern  = None
         try:
             patterns_data = json.loads(Path(patterns_path).read_text())
             for profile in ['o3stripped', 'o2stripped', 'o1stripped', 'o0stripped']:
-                pat = patterns_data.get('static', {}).get(profile, {}).get(
+                pattern = patterns_data.get('static', {}).get(profile, {}).get(
                     'panic_bounds_check', {}).get('pattern')
-                if pat and verify_panic_pattern(data, panic_file_off, pat):
-                    panic_pattern = pat
+                if pattern and verify_panic_pattern(data, panic_file_offset, pattern):
+                    panic_pattern = pattern
                     break
         except Exception:
             pass
 
-    print(f"[INFO] panic_bounds_check @ file={hex(panic_file_off)} "
+    print(f"[INFO] panic_bounds_check @ file={hex(panic_file_offset)} "
           f"va={hex(panic_va) if panic_va else 'None'}")
 
-    dr_regs = {}
+    dr_registers = {}
     if args.dr_log and args.hit_index:
-        dr_regs = parse_dr_regs(args.dr_log, args.hit_index)
-        if dr_regs:
+        dr_registers = parse_dr_registers(args.dr_log, args.hit_index)
+        if dr_registers:
             print(f"[INFO] DR regs loaded from hit #{args.hit_index}")
         else:
             print(f"[WARN] No hit #{args.hit_index} found in DR log")
@@ -1398,20 +1387,20 @@ def main():
                   f"({len(got_resolutions)} total)")
 
     print("[INFO] Precomputing frame sizes...")
-    frame_sizes = precompute_frame_sizes(binary_path, file_offsets, segs)
-    for fo, fs in frame_sizes.items():
-        print(f"  {hex(fo)} -> frame_size={fs}")
+    frame_sizes = precompute_frame_sizes(binary_path, file_offsets, segments)
+    for file_offset, frame_size in frame_sizes.items():
+        print(f"  {hex(file_offset)} -> frame_size={frame_size}")
 
     r2 = r2pipe.open(binary_path, flags=['-2'])
     r2.cmd('aaa')
 
     results = []
-    for fo in file_offsets:
-        result = check_address(r2, fo, segs, panic_va,
-                               frame_size=frame_sizes.get(fo),
-                               dr_regs=dr_regs,
+    for file_offset in file_offsets:
+        result = check_address(r2, file_offset, segments, panic_va,
+                               frame_size=frame_sizes.get(file_offset),
+                               dr_registers=dr_registers,
                                alloc_table=alloc_table,
-                               panic_file_off=panic_file_off,
+                               panic_file_offset=panic_file_offset,
                                panic_pattern=panic_pattern,
                                binary_data=data,
                                got_resolutions=got_resolutions)
@@ -1425,11 +1414,11 @@ def main():
     if args.json or args.out:
         output = {
             'binary': binary_path,
-            'panic_bounds_check': hex(panic_file_off),
-            'checks': [r.to_dict() for r in results],
+            'panic_bounds_check': hex(panic_file_offset),
+            'checks': [check_result.to_dict() for check_result in results],
             'summary': {
-                v: sum(1 for r in results if r.verdict == v)
-                for v in ('VALID', 'JUMP_MODIFIED', 'TARGET_HIJACKED',
+                verdict: sum(1 for check_result in results if check_result.verdict == verdict)
+                for verdict in ('VALID', 'JUMP_MODIFIED', 'TARGET_HIJACKED',
                           'FLAG_CORRUPTED', 'WRONG_CONDITION',
                           'WRONG_REGISTER', 'STRIDE_VIOLATED',
                           'SINK_CORRUPTED', 'UNRESOLVABLE')

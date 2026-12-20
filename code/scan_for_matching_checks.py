@@ -28,31 +28,29 @@ import r2pipe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_access_heuristic import r2_disasm, find_access_heuristic  # noqa: E402
+from test_access_heuristic import r2_disassemble, find_access_heuristic  # noqa: E402
 
 
-def scan_text_section(r2, start: int, size: int, target_imm: int,
+def scan_text_section(r2, start: int, size: int, target_immediate: int,
                        tolerance: int, chunk: int = 2000) -> list[dict]:
-    """
-    walk [start, start+size) for cmp/test/sub whose first immediate is within
-    tolerance of target_imm. r2_disasm gives no instruction length, so chunks
-    overlap and each restarts at the last instruction seen, skipping it via
-    `seen` - wasteful, but it never misses a boundary.
-    """
+    # walk [start, start+size) for cmp/test/sub whose first immediate is within
+    # tolerance of target_immediate. r2_disassemble gives no instruction length, so chunks
+    # overlap and each restarts at the last instruction seen, skipping it via
+    # `seen` - wasteful, but it never misses a boundary.
     candidates = []
     seen: set[int] = set()
-    addr = start
+    address = start
     end = start + size
 
-    while addr < end:
-        insns = r2_disasm(r2, addr, chunk)
-        if not insns:
+    while address < end:
+        instructions = r2_disassemble(r2, address, chunk)
+        if not instructions:
             break
 
         progressed = False
-        last_va = addr
-        for insn in insns:
-            va = insn['va']
+        last_va = address
+        for instruction in instructions:
+            va = instruction['va']
             if va is None or va >= end:
                 continue
             if va in seen:
@@ -61,39 +59,39 @@ def scan_text_section(r2, start: int, size: int, target_imm: int,
             last_va = va
             progressed = True
 
-            if insn['mnem'] in ('cmp', 'test', 'sub'):
-                m = re.search(r'0x[0-9a-fA-F]+', insn['operands'])
-                if m:
+            if instruction['mnem'] in ('cmp', 'test', 'sub'):
+                match = re.search(r'0x[0-9a-fA-F]+', instruction['operands'])
+                if match:
                     try:
-                        imm = int(m.group(0), 16)
-                        if abs(imm - target_imm) <= tolerance:
-                            candidates.append(insn)
+                        immediate = int(match.group(0), 16)
+                        if abs(immediate - target_immediate) <= tolerance:
+                            candidates.append(instruction)
                     except ValueError:
                         pass
 
-        if not progressed or last_va <= addr:
+        if not progressed or last_va <= address:
             break
-        addr = last_va
+        address = last_va
 
     return candidates
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
+    parser = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('binary')
-    ap.add_argument('target_immediate', help='hex, e.g. 0x13')
-    ap.add_argument('--tolerance', type=int, default=1,
+    parser.add_argument('binary')
+    parser.add_argument('target_immediate', help='hex, e.g. 0x13')
+    parser.add_argument('--tolerance', type=int, default=1,
                      help='max abs difference from target_immediate to still match '
                           '(default 1, matching reg77\'s own is_index/is_bound convention)')
-    args = ap.parse_args()
+    args = parser.parse_args()
 
-    target_imm = int(args.target_immediate, 16)
+    target_immediate = int(args.target_immediate, 16)
 
     r2 = r2pipe.open(args.binary, flags=['-2'])
     try:
         sections = r2.cmdj('iSj') or []
-        text = next((s for s in sections if s.get('name') == '.text'), None)
+        text = next((section for section in sections if section.get('name') == '.text'), None)
         if text is None:
             print("[ERROR] no .text section found via 'iSj' -- is this a valid ELF?",
                   file=sys.stderr)
@@ -102,10 +100,10 @@ def main():
         start = text['vaddr']
         size = text['vsize']
         print(f"[INFO] scanning .text: {hex(start)}-{hex(start + size)} "
-              f"({size} bytes) for cmp/test/sub vs {hex(target_imm)} "
+              f"({size} bytes) for cmp/test/sub vs {hex(target_immediate)} "
               f"(+/-{args.tolerance})")
 
-        candidates = scan_text_section(r2, start, size, target_imm, args.tolerance)
+        candidates = scan_text_section(r2, start, size, target_immediate, args.tolerance)
         print(f"[INFO] {len(candidates)} candidate(s) found")
         if len(candidates) > 50:
             print(f"[WARN] {len(candidates)} is a lot -- this is very likely mostly "
@@ -115,29 +113,29 @@ def main():
         print()
 
         results = []
-        for c in sorted(candidates, key=lambda x: x['va']):
-            insns = r2_disasm(r2, c['va'], 15)
+        for candidate in sorted(candidates, key=lambda entry: entry['va']):
+            instructions = r2_disassemble(r2, candidate['va'], 15)
             # no shared claimed-set across candidates here: that mechanism
             # assumes ascending-address order reflects real ownership, which
             # holds for confirmed checks but not for a pool full of decoys.
             # evaluated independently, two cmp_va's can legitimately report the
             # same access_va - and that is worth seeing, not hiding.
-            access_va, detail = find_access_heuristic(insns)
-            results.append((c['va'], c['mnem'], c['operands'], access_va, detail))
+            access_va, detail = find_access_heuristic(instructions)
+            results.append((candidate['va'], candidate['mnem'], candidate['operands'], access_va, detail))
 
         access_va_owners: dict[int, list[int]] = {}
         for cmp_va, _, _, access_va, _ in results:
             if access_va is not None:
                 access_va_owners.setdefault(access_va, []).append(cmp_va)
 
-        for cmp_va, mnem, operands, access_va, detail in results:
+        for cmp_va, mnemonic, operands, access_va, detail in results:
             flag = ""
             if access_va is not None and len(access_va_owners[access_va]) > 1:
-                others = [hex(v) for v in access_va_owners[access_va] if v != cmp_va]
+                others = [hex(other_cmp_va) for other_cmp_va in access_va_owners[access_va] if other_cmp_va != cmp_va]
                 flag = (f"  *** SHARED with {others} -- likely cross-function "
                         f"contamination or a genuine chained check, not "
                         f"distinguishable from address alone ***")
-            print(f"cmp_va={hex(cmp_va)}  '{mnem} {operands}'{flag}")
+            print(f"cmp_va={hex(cmp_va)}  '{mnemonic} {operands}'{flag}")
             print(f"  access_va={hex(access_va) if access_va is not None else None}")
             print(f"  detail: {detail}")
             print()

@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""
-generate_input_files.py - build the inputs/inp_<opt>.txt tables for the toys.
-
-runs run_all_opts.sh for every toy configured below, reads back which cmp_va's
-were confirmed at each opt level, looks up each one's access_va, and writes one
-file per opt level covering every toy.
-
-it does not guess: if more than one distinct cmp_va is confirmed for a toy at an
-opt level, every one of them gets its own row and a note is printed. picking the
-first YES would have been wrong more than once (a vec-growth false positive, and
-one toy with two genuinely separate checks).
-
-row format:
-    binary  cmp_va  access_va  opt_level  binary_arg
-
-binary_arg is '-' when the toy takes no input, 'STDIN:<value>' when it reads
-stdin (run_pipeline.sh understands that prefix), or a space-joined argument list.
-
-    python3 generate_input_files.py
-"""
+# generate_input_files.py - build the inputs/inp_<opt>.txt tables for the toys.
+#
+# runs run_all_opts.sh for every toy configured below, reads back which cmp_va's
+# were confirmed at each opt level, looks up each one's access_va, and writes one
+# file per opt level covering every toy.
+#
+# it does not guess: if more than one distinct cmp_va is confirmed for a toy at an
+# opt level, every one of them gets its own row and a note is printed. picking the
+# first yes would have been wrong more than once (a vec-growth false positive, and
+# one toy with two genuinely separate checks).
+#
+# row format:
+#     binary  cmp_va  access_va  opt_level  binary_arg
+#
+# binary_arg is '-' when the toy takes no input, 'STDIN:<value>' when it reads
+# stdin (run_pipeline.sh understands that prefix), or a space-joined argument list.
+#
+#     python3 generate_input_files.py
 
 from __future__ import annotations
 
@@ -64,16 +62,16 @@ SUMMARY_YES_RE = re.compile(r'^\s*cmp_va=(0x[0-9a-fA-F]+):.*verdict: YES')
 
 def run_toy(toy: str, target_index: int, target_bound: int,
             args: list[str] | None, stdin_value: str | None) -> str:
-    """Run run_all_opts.sh for one toy, return its full captured stdout."""
-    cmd = [str(RUN_ALL_OPTS), toy, str(target_index), str(target_bound)]
+    # run run_all_opts.sh for one toy, return its full captured stdout.
+    command = [str(RUN_ALL_OPTS), toy, str(target_index), str(target_bound)]
     if stdin_value is not None:
-        cmd += ['--stdin', stdin_value]
+        command += ['--stdin', stdin_value]
     elif args:
-        cmd += args
+        command += args
 
-    print(f"[RUN] {toy}: {' '.join(cmd[:4])}"
-          f"{' ...(+%d more args)' % (len(cmd) - 4) if len(cmd) > 4 else ''}")
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(f"[RUN] {toy}: {' '.join(command[:4])}"
+          f"{' ...(+%d more args)' % (len(command) - 4) if len(command) > 4 else ''}")
+    result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode not in (0, 1):
         print(f"[WARN] {toy}: run_all_opts.sh exited {result.returncode} "
               f"(may still be fine -- 1 just means 'not all confirmed')",
@@ -82,17 +80,17 @@ def run_toy(toy: str, target_index: int, target_bound: int,
 
 
 def split_into_opt_blocks(output: str) -> dict[str, str]:
-    """Split run_all_opts.sh's combined output into one chunk per opt level."""
+    # split run_all_opts.sh's combined output into one chunk per opt level.
     blocks: dict[str, str] = {}
     lines = output.splitlines()
     current_opt = None
     current_lines: list[str] = []
     for line in lines:
-        m = HEADER_RE.match(line)
-        if m:
+        match = HEADER_RE.match(line)
+        if match:
             if current_opt is not None:
                 blocks[current_opt] = '\n'.join(current_lines)
-            current_opt = m.group(2)
+            current_opt = match.group(2)
             current_lines = []
         else:
             current_lines.append(line)
@@ -102,32 +100,32 @@ def split_into_opt_blocks(output: str) -> dict[str, str]:
 
 
 def find_confirmed_cmp_vas(block: str) -> set[str]:
-    """All distinct cmp_va's with a YES verdict anywhere in this block,
-    covering both the per-row table format and the capped-summary format."""
+    # all distinct cmp_va's with a yes verdict anywhere in this block,
+    # covering both the per-row table format and the capped-summary format.
     found = set()
     for line in block.splitlines():
-        m = TABLE_YES_RE.match(line)
-        if m:
-            found.add(m.group(1))
+        match = TABLE_YES_RE.match(line)
+        if match:
+            found.add(match.group(1))
             continue
-        m = SUMMARY_YES_RE.match(line)
-        if m:
-            found.add(m.group(1))
+        match = SUMMARY_YES_RE.match(line)
+        if match:
+            found.add(match.group(1))
     return found
 
 
 def find_access_va(binary_path: Path, cmp_va: str) -> str | None:
-    """Call find_access_for_cmp.py and parse its printed access_va."""
+    # call find_access_for_cmp.py and parse its printed access_va.
     result = subprocess.run(
         [sys.executable, str(SCRIPT_DIR / 'find_access_for_cmp.py'),
          str(binary_path), cmp_va],
         capture_output=True, text=True)
-    m = re.search(r'access_va=(0x[0-9a-fA-F]+|None)', result.stdout)
-    if not m or m.group(1) == 'None':
+    match = re.search(r'access_va=(0x[0-9a-fA-F]+|None)', result.stdout)
+    if not match or match.group(1) == 'None':
         print(f"[WARN] {binary_path}: find_access_for_cmp.py found no "
               f"access_va for {cmp_va}", file=sys.stderr)
         return None
-    return m.group(1)
+    return match.group(1)
 
 
 def main():
@@ -166,7 +164,7 @@ def main():
                           file=sys.stderr)
                     continue
 
-                # cmp_va IS the label now - it's already unique by
+                # cmp_va is the label now - it's already unique by
                 # construction, no separate label column or #idx suffix needed.
                 if stdin_value is not None:
                     binary_arg = f"STDIN:{stdin_value}"
