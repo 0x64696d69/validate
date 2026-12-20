@@ -12,7 +12,8 @@ from collections import defaultdict
 
 VARIANTS = [
     'unmodified', 'removed', 'jmp', 'corrupt', 'signed',
-    'wrong_reg', 'wrong_mult', 'wrong_bound', 'no_sink', 'corrupt_sink',
+    'wrong_reg', 'wrong_mult', 'wrong_bound', 'wronger_bound', 'no_sink',
+    'corrupt_sink',
 ]
 
 AXIS_TO_VERDICT = {

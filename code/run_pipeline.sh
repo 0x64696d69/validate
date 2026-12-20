@@ -7,7 +7,11 @@
 #
 # checks_file is a tab-separated table, one row per check:
 #
-#   binary  cmp_va  access_va  opt_level  binary_arg
+#   binary  cmp_va  access_va  opt_level  binary_arg  [binary_file]
+#
+# binary is the crate name. binary_file, optional, names the executable inside
+# <bin_base_dir>/<crate>/<opt>/; without it (or with '-') the first elf there,
+# alphabetically, is used.
 #
 # cmp_va is the label, so there is no separate label column. the hit index is
 # not given either: it is resolved after the capture, by taking the last firing
@@ -20,6 +24,8 @@
 #   --bound-delta N     passed through to patcher.py
 #   --seed N            passed through to patcher.py (corrupt method choice)
 #   --no-dr             skip dynamorio, static analysis only
+#   --resume            skip checks that already finished in --results-dir
+#   --clean-binaries    delete each check's patched binaries once it is done
 
 set -o pipefail
 
@@ -32,17 +38,23 @@ OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/../out/binaries}"
 export DR_CLIENT_DIR="${DR_CLIENT_DIR:-$SCRIPT_DIR/../dr_client}"
 BIN_BASE_DIR="${BIN_BASE_DIR:-$SCRIPT_DIR/../binaries}"
 
-# binaries are looked up under <bin_base_dir>/<crate>/<opt>/, first elf
-# alphabetically. these are the unstripped builds: the addresses were derived
-# against them and are only valid there.
+# binaries are looked up under <bin_base_dir>/<crate>/<opt>/: the file the row
+# names, else the first elf alphabetically. the addresses are only valid for the
+# build they were derived from; stripping that build does not move them.
 resolve_binary_path() {
     local crate_name="$1"
     local opt_level="$2"
+    local binary_file="$3"
     python3 -c "
 import os
 bin_dir = '$BIN_BASE_DIR/$crate_name/$opt_level'
+binary_file = '$binary_file'
 if not os.path.isdir(bin_dir):
     print('FAIL')
+    raise SystemExit
+if binary_file and binary_file != '-':
+    p = os.path.join(bin_dir, binary_file)
+    print(p if os.path.isfile(p) else 'FAIL')
     raise SystemExit
 candidates = []
 for entry in sorted(os.listdir(bin_dir)):
@@ -66,6 +78,8 @@ NO_DR=0
 FILTER_PATCHES=""
 BOUND_DELTA=""
 SEED_ARGS=""
+RESUME=0
+CLEAN_BINARIES=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --out-dir)     OUT_DIR="$2";     shift 2 ;;
@@ -75,6 +89,8 @@ while [[ $# -gt 0 ]]; do
         --patches)     FILTER_PATCHES="$2"; shift 2 ;;
         --bound-delta) BOUND_DELTA="$2"; shift 2 ;;
         --seed)        SEED_ARGS="--seed $2"; shift 2 ;;
+        --resume)      RESUME=1;         shift 1 ;;
+        --clean-binaries) CLEAN_BINARIES=1; shift 1 ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
 done
@@ -132,7 +148,7 @@ print(last_n if last_n is not None else 'FAIL')
 "
 }
 
-while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG \
+while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG BINARY_FILE \
     || [[ -n "$BINARY_NAME" ]]; do
 
     [[ "$BINARY_NAME" =~ ^#.*$ || -z "$BINARY_NAME" ]] && continue
@@ -141,9 +157,9 @@ while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG \
         continue
     fi
 
-    BINARY=$(resolve_binary_path "$BINARY_NAME" "$OPT_LEVEL")
+    BINARY=$(resolve_binary_path "$BINARY_NAME" "$OPT_LEVEL" "$BINARY_FILE")
     if [ "$BINARY" = "FAIL" ]; then
-        echo "[ERROR] Could not resolve binary for crate=$BINARY_NAME opt=$OPT_LEVEL under $BIN_BASE_DIR/$BINARY_NAME/$OPT_LEVEL/"
+        echo "[ERROR] Could not resolve binary for crate=$BINARY_NAME opt=$OPT_LEVEL file=${BINARY_FILE:--} under $BIN_BASE_DIR/$BINARY_NAME/$OPT_LEVEL/"
         continue
     fi
     LABEL="${BINARY_NAME}_${CMP_VA}"   # cmp_va IS the label now
@@ -151,6 +167,11 @@ while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG \
 
     BIN_OUT_DIR="$OUT_DIR/$LABEL/$OPT_LEVEL"
     RES_OUT_DIR="$RESULTS_DIR/$LABEL/$OPT_LEVEL"
+
+    if [ "$RESUME" = "1" ] && [ -f "$RES_OUT_DIR/.done" ]; then
+        echo "[RESUME] $LABEL ($OPT_LEVEL) already done, skipping"
+        continue
+    fi
 
     CMP_OFFSET=$(elf_va_to_file_off "$BINARY" "$CMP_VA")
     ACCESS_OFFSET=$(elf_va_to_file_off "$BINARY" "$ACCESS_VA")
@@ -228,7 +249,10 @@ while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG \
         "$PATTERNS" \
         "${DR_LOG_ARGS[@]}" \
         --out "$RES_OUT_DIR/${LABEL}_unmodified.json" \
-        2>&1 | tee /tmp/validate_step1.log | head -20
+        > /tmp/validate_step1.log 2>&1
+    # show the start only. not "| head" on the live output: head closing the
+    # pipe kills axis_checker before it writes its json.
+    head -20 /tmp/validate_step1.log
     _T1=$(date +%s.%N)
     _BINSIZE=$(stat -c%s "$BIN_OUT_DIR/${BINARY_NAME}_unmodified" 2>/dev/null || echo 0)
     echo "$LABEL	$OPT_LEVEL	unmodified	$_BINSIZE	$(echo "$_T1 - $_T0" | bc)" >> "$TIMING_LOG"
@@ -236,11 +260,13 @@ while IFS=$'\t' read -r BINARY_NAME CMP_VA ACCESS_VA OPT_LEVEL BINARY_ARG \
     if grep -q "\[FATAL\]" /tmp/validate_step1.log; then
         echo ""
         echo "========================================"
-        echo "[ABORT] axis_checker.py hit a [FATAL] condition (malformed r2 instruction)."
+        echo "[SKIP CHECK] axis_checker.py hit a [FATAL] condition (malformed r2 instruction)."
         echo "        Full output:"
         cat /tmp/validate_step1.log
         echo "========================================"
-        exit 1
+        printf '%s\t%s\t%s\n' "$LABEL" "$OPT_LEVEL" unmodified >> "$RESULTS_DIR/failed_checks.tsv"
+        [ "$CLEAN_BINARIES" = "1" ] && rm -rf "$BIN_OUT_DIR"
+        continue
     fi
     echo "  -> ${LABEL}_unmodified.json"
 
@@ -295,7 +321,7 @@ except: print('0x0')
         IFS=',' read -ra VARIANTS <<< "$FILTER_PATCHES"
     else
         VARIANTS=(unmodified removed jmp corrupt signed wrong_reg \
-                  wrong_mult wrong_bound no_sink corrupt_sink)
+                  wrong_mult wrong_bound wronger_bound no_sink corrupt_sink)
     fi
 
     for VARIANT in "${VARIANTS[@]}"; do
@@ -329,11 +355,11 @@ except: print('0x0')
         if grep -q "\[FATAL\]" /tmp/validate_${VARIANT}.log; then
             echo ""
             echo "========================================"
-            echo "[ABORT] axis_checker.py hit a [FATAL] condition (malformed r2 instruction) on variant=$VARIANT."
+            echo "[SKIP VARIANT] axis_checker.py hit a [FATAL] condition (malformed r2 instruction) on variant=$VARIANT."
             echo "        Full output:"
             cat /tmp/validate_${VARIANT}.log
             echo "========================================"
-            exit 1
+            printf '%s\t%s\t%s\n' "$LABEL" "$OPT_LEVEL" "$VARIANT" >> "$RESULTS_DIR/failed_checks.tsv"
         fi
     done
 
@@ -344,6 +370,11 @@ except: print('0x0')
     python3 "$SCRIPT_DIR/aggregate.py" "$BINARY_NAME" \
         --results-dir "$RESULTS_DIR" \
         --opt-level "$OPT_LEVEL"
+
+    touch "$RES_OUT_DIR/.done"
+    if [ "$CLEAN_BINARIES" = "1" ]; then
+        rm -rf "$BIN_OUT_DIR"
+    fi
 
     echo ""
     echo "Done. Full JSON results in $RES_OUT_DIR/"
