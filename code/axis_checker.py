@@ -645,7 +645,16 @@ def axis_panic_target(r2, instructions_forward: list[dict],
     raw_targets = set()
     if jump_instruction['jump'] is not None:
         raw_targets.add(jump_instruction['jump'])
-    raw_targets.add(jump_instruction['va'] + jump_instruction['length'])
+    fall_through_va = jump_instruction['va'] + jump_instruction['length']
+    # two jumps on one compare: `cmp r13, r10; je grow; jbe panic` (a push that may
+    # grow the buffer first). the second jump reads the same flags, so its targets
+    # are this check's branches too, and the code after it is the fall-through.
+    second_jump = next(iter(r2_disassemble(r2, fall_through_va, 1)), None)
+    if second_jump is not None and second_jump['mnem'] in COND_JUMPS \
+            and second_jump.get('jump') is not None:
+        raw_targets.add(second_jump['jump'])
+        fall_through_va = second_jump['va'] + second_jump['length']
+    raw_targets.add(fall_through_va)
 
     # follow bare jmp hops only when the destination is before access_va. a cave
     # that jumps back into the normal path must not be followed - scanning it
@@ -657,8 +666,6 @@ def axis_panic_target(r2, instructions_forward: list[dict],
             all_targets.add(target)  # keep original, don't follow the hop
         else:
             all_targets.add(resolved)
-
-    fall_through_va = jump_instruction['va'] + jump_instruction['length']
 
     print(f"[DBG] PANIC_TARGET: panic_va={hex(panic_va)} access_va={hex(access_va) if access_va else None}")
     print(f"[DBG] PANIC_TARGET: jump={jump_instruction['mnem']} @ {hex(jump_instruction['va'])} "
@@ -929,7 +936,8 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                        skip_vas: Optional[set[int]] = None,
                        loop_varying: Optional[set[str]] = None,
                        loop_rising: Optional[set[str]] = None,
-                       cmp_operands: Optional[list[str]] = None
+                       cmp_operands: Optional[list[str]] = None,
+                       count_element_address: bool = False
                        ) -> tuple[Optional[dict], set[str]]:
     # find the first memory access, in instructions_after (the straight-line code after
     # the cmp), indexed by a register holding the checked value. returns
@@ -969,6 +977,18 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
     # an index.
     derived: set[str] = set()
     derived_slots: set[str] = set()
+    # registers holding the checked value times a constant, maybe plus a pointer: an
+    # element address built by arithmetic, `imul rdx, rdx, 0xc; add rdx, [rax];
+    # mov [rdx + 4], esi` or `shl rcx, 4; add rcx, [rdx + 0x20]; cmp rax, [rcx + 8]`.
+    # dereferenced, they are the access even as the base, in a cmp/test too.
+    multiplied: set[str] = set()
+    multiplied_slots: set[str] = set()
+    # multiplied registers with a pointer added: a whole element address. with
+    # count_element_address, storing it, passing it to a call or returning it is
+    # taking a reference to the element (`&v[i]`), which rust bounds-checks too:
+    # `imul rcx, rdi, 0x230; add rcx, [rip + X]; mov [rbp - 0x10d0], rcx`
+    element_address: set[str] = set()
+    ARGUMENT_REGISTERS = {'rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'}
 
     def counts_as_access(instruction: dict, memory_operand: str, hit: set[str]) -> bool:
         # which registers of the operand are scaled, which are plain
@@ -986,6 +1006,8 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
             plain = {register for register in plain if register in loop_varying}
         # a value compared inside a cmp/test, with no loop to tell base from index,
         # counts only as a scaled index
+        if hit & multiplied:
+            return True
         if instruction['mnem'] in ('cmp', 'test') and loop_varying is None:
             return bool(hit & derived & scaled) or bool(plain & scaled)
         return bool(hit & derived) or any(_in_index_position(memory_operand, register)
@@ -1144,7 +1166,15 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
             if previous['mnem'] in _RSP_MOVERS or previous['mnem'] == 'jmp' or not remaining:
                 break
             parts = previous['operands'].split(',', 1)
-            if previous['mnem'] in COND_JUMPS or len(parts) != 2 or '[' in parts[0]:
+            if previous['mnem'] in COND_JUMPS or len(parts) != 2:
+                continue
+            if '[' in parts[0]:
+                # a compared register stored after its last write, so the slot holds
+                # the compared value at the cmp: `mov eax, eax; mov [rsp + 0x20], rax;
+                # mov rcx, [rcx + 8]; cmp rax, rcx; jb ok` ... `ok: mov rdx, [rsp + 0x20]`
+                slot = _stack_slot(extract_bracket_operand(parts[0]))
+                if slot and previous['mnem'] == 'mov' and extract_registers(parts[1]) & remaining:
+                    related_slots.add(slot)
                 continue
             written = extract_registers(parts[0]) & remaining
             if not written:
@@ -1160,7 +1190,11 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
         operands = instruction['operands']
 
         if mnemonic in ('ret', 'ret_far', 'retn'):
+            if count_element_address and 'rax' in element_address:
+                return instruction, {'element address returned in rax'}
             break
+        if count_element_address and mnemonic == 'call' and element_address & ARGUMENT_REGISTERS:
+            return instruction, {f"element address passed in {'/'.join(sorted(element_address & ARGUMENT_REGISTERS))}"}
         # padding: `nop word cs:[rax + rax]` reads nothing
         if mnemonic == 'nop':
             continue
@@ -1192,8 +1226,10 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
         memory_operand = extract_bracket_operand(operands)
         if memory_operand is not None and instruction['va'] not in skip_vas:
             memory_registers = extract_registers(memory_operand)
-            # a bare stack slot is a variable, not an indexed access
-            if _stack_slot(memory_operand) is None and memory_registers & related \
+            # a bare stack slot is a variable, not an indexed access; but at o1+ rbp can
+            # hold data: `shl rbp, 4; add rbp, [rsp + 0xb8]; mov rcx, [rbp]`
+            is_slot = _stack_slot(memory_operand) is not None and not memory_registers & multiplied
+            if not is_slot and memory_registers & related \
                     and counts_as_access(instruction, memory_operand, memory_registers & related):
                 return instruction, memory_registers & related
 
@@ -1205,6 +1241,9 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
             continue
         destination_text, source_text = parts
 
+        if count_element_address and '[' in destination_text and mnemonic == 'mov' \
+                and extract_registers(source_text) & element_address:
+            return instruction, extract_registers(source_text) & element_address
         # store: mov [slot], reg
         if '[' in destination_text:
             slot = _stack_slot(extract_bracket_operand(destination_text))
@@ -1215,9 +1254,14 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                         derived_slots.add(slot)
                     else:
                         derived_slots.discard(slot)
+                    if extract_registers(source_text) & multiplied:
+                        multiplied_slots.add(slot)
+                    else:
+                        multiplied_slots.discard(slot)
                 else:
                     related_slots.discard(slot)
                     derived_slots.discard(slot)
+                    multiplied_slots.discard(slot)
             continue
 
         destination_registers = extract_registers(destination_text)
@@ -1233,6 +1277,14 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
             source_derived = bool(extract_registers(source_text) & derived)
         destination_related = bool(destination_registers & related)
 
+        source_multiplied = (source_slot in multiplied_slots) if source_slot is not None \
+            else bool(extract_registers(source_text) & multiplied)
+        # the checked value times a constant: `imul rdx, rdi, 0x230`, `lea rax, [rbp*2]`,
+        # `lea rax, [rdx + rdx*4]` (a related register in a scaled term, nothing unrelated)
+        scaled_lea = mnemonic == 'lea' and source_slot is None and re.search(r'\*\s*\d', source_text) \
+            and extract_registers(source_text) and extract_registers(source_text) <= related
+        multiplies = (mnemonic == 'imul' and source_text.count(',') == 1 and source_related
+                      and re.search(r',\s*(0x[0-9a-f]+|\d+)\s*$', source_text)) or scaled_lea
         if mnemonic in PROPAGATING_MNEMS:
             if source_related:
                 related |= destination_registers
@@ -1241,18 +1293,47 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                     derived -= destination_registers
                 else:
                     derived |= destination_registers
+                source_element = source_slot is None and bool(extract_registers(source_text) & element_address)
+                if multiplies or (mnemonic in ('mov', 'add', 'lea') and source_multiplied):
+                    multiplied |= destination_registers
+                elif mnemonic in ('mov', 'lea', 'movzx', 'movsx', 'movsxd', 'imul'):
+                    multiplied -= destination_registers
+                if mnemonic == 'mov' and source_element:
+                    element_address |= destination_registers
+                elif mnemonic == 'add' and source_multiplied and not destination_related:
+                    # a pointer plus the element offset: `shl rdx, 4; add rax, rdx`
+                    element_address |= destination_registers
+                elif mnemonic != 'add':
+                    element_address -= destination_registers
             elif mnemonic in ('mov', 'lea', 'movzx', 'movsx', 'movsxd') \
                     or (mnemonic == 'imul' and source_text.count(',') == 1):
                 # dest fully overwritten from unrelated sources. the three-operand
                 # `imul rax, rdx, 0x38` writes rdx * 0x38 into rax and never reads rax
                 related -= destination_registers
                 derived -= destination_registers
+                multiplied -= destination_registers
+                element_address -= destination_registers
             elif destination_related:
-                # add/sub/imul of something else into a related register
+                # add/sub/imul of something else into a related register. adding a
+                # pointer to an element offset keeps it an element address
                 derived |= destination_registers
+                if mnemonic not in ('add',):
+                    multiplied -= destination_registers
+                    element_address -= destination_registers
+                elif destination_registers & multiplied \
+                        and not re.fullmatch(r'\s*-?(0x[0-9a-f]+|\d+)\s*', source_text):
+                    # a pointer (register or memory), not a constant, added in
+                    element_address |= destination_registers & multiplied
         elif destination_related and mnemonic in ('shl', 'sal', 'shr', 'sar', 'imul', 'and', 'or', 'neg', 'not', 'inc', 'dec'):
             # computed in place from the related value
             derived |= destination_registers
+            element_address -= destination_registers
+            if mnemonic in ('shl', 'sal') and re.fullmatch(r'\s*(0x[0-9a-f]+|\d+)\s*', source_text):
+                multiplied |= destination_registers
+            elif mnemonic == 'imul' and re.fullmatch(r'\s*(0x[0-9a-f]+|\d+)\s*', source_text):
+                multiplied |= destination_registers
+            else:
+                multiplied -= destination_registers
 
     return None, set()
 
@@ -1265,7 +1346,8 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
                                loop_varying: Optional[set[str]] = None,
                                loop_rising: Optional[set[str]] = None,
                                instructions_chained_path: Optional[list[dict]] = None,
-                               chained_check_registers: Optional[set[str]] = None) -> AxisResult:
+                               chained_check_registers: Optional[set[str]] = None,
+                               index_registers: Optional[set[str]] = None) -> AxisResult:
     # axis 5: the register used in the cmp, or a value derived from it, indexes a
     # memory access after the cmp. see trace_index_access for what "derived"
     # covers.
@@ -1321,6 +1403,20 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
         instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
                                        instructions_loop_path[1:], instructions_before,
                                        loop_varying=loop_varying, loop_rising=loop_rising, cmp_operands=operand_parts)
+    # a reference to the element taken, not read here: `imul rcx, rdi, 0x230; add rcx,
+    # [rip + X]; mov [rbp - 0x10d0], rcx`. from the index alone, never the length: an
+    # end pointer `ptr + len * size` has the same shape. index_registers is set only
+    # when the index side is certain (see check_address).
+    if instruction is None and index_registers:
+        for path in (instructions_linear, instructions_safe_path):
+            if not path:
+                continue
+            instruction, hit = trace_index_access(index_registers, cmp_instruction['va'],
+                                                  path[1:], instructions_before,
+                                                  loop_varying=loop_varying, loop_rising=loop_rising,
+                                                  cmp_operands=operand_parts, count_element_address=True)
+            if instruction is not None:
+                break
     if instruction is not None:
         return AxisResult('REGISTER_CONSISTENCY', True,
             f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_registers))}) "
@@ -2091,11 +2187,21 @@ def check_address(r2, file_offset: int, segments: list,
         if loop is not None:
             instructions_loop_path, loop_varying, loop_rising = loop
 
+    # the index side is certain for `cmp index, length` with jae/jb (and aliases): the
+    # first operand, when it is a plain register
+    index_registers = None
+    if cmp_instruction is not None and cmp_instruction['mnem'] == 'cmp':
+        first_jump = next((instruction for instruction in instructions_linear[1:6]
+                           if instruction['mnem'] in COND_JUMPS), None)
+        first_operand = cmp_instruction['operands'].split(',')[0].strip().lower()
+        if first_jump is not None and first_jump['mnem'] in ('jae', 'jnb', 'jnc', 'jb', 'jnae', 'jc') \
+                and '[' not in first_operand and extract_registers(first_operand):
+            index_registers = extract_registers(first_operand)
     ax5 = axis_register_consistency(cmp_instruction, instructions_linear, instructions_backward,
                                     instructions_safe_path, instructions_loop_path, loop_varying,
                                     instructions_chained_path=instructions_chained_path,
                                     chained_check_registers=chained_check_registers,
-                                    loop_rising=loop_rising)
+                                    loop_rising=loop_rising, index_registers=index_registers)
 
     # ja/jnbe accept the bound itself, so stride needs to know which
     jump_mnemonic = jump_instruction['mnem'] if jump_instruction else ''
