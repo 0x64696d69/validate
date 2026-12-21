@@ -441,6 +441,11 @@ def _resolve_one_jump_hop(r2, target: int) -> int:
 # (arithmetic, a cmp, a branch, a store outside the stack frame) means the path is
 # not a plain panic path, so the walk stops.
 _PANIC_PATH_SETUP = {'lea', 'mov', 'movzx', 'movsx', 'xor', 'movabs'}
+# register arithmetic a panic path may do to compute an argument: slice-range panics
+# report `max(start, end)`, as in `add rax, rdi; cmp rcx, rax; cmova rax, rcx`. it is
+# accepted only when a cmov follows before the call, so the inc/dec of a no_sink cave
+# still stops the walk.
+_PANIC_PATH_ARITHMETIC = {'add', 'sub', 'inc', 'dec', 'cmp'}
 
 
 def _walk_to_panic(r2, start_va: int, panic_va: int, got_resolutions: Optional[dict],
@@ -454,6 +459,7 @@ def _walk_to_panic(r2, start_va: int, panic_va: int, got_resolutions: Optional[d
     path = [hex(start_va)]
     walked: list[dict] = []
     hops = 0
+    arithmetic = False
     while len(walked) < max_instructions:
         instructions = r2_disassemble(r2, current, max_instructions - len(walked))
         if not instructions:
@@ -462,6 +468,8 @@ def _walk_to_panic(r2, start_va: int, panic_va: int, got_resolutions: Optional[d
             walked.append(instruction)
             mnemonic, operands = instruction['mnem'], instruction['operands']
             if mnemonic == 'call':
+                if arithmetic and not any(step['mnem'].startswith('cmov') for step in walked):
+                    return None
                 if instruction.get('jump') == panic_va and '[' not in operands:
                     return ' -> '.join(path) + f" -> call panic @ {hex(instruction['va'])}"
                 if got_resolutions:
@@ -477,6 +485,9 @@ def _walk_to_panic(r2, start_va: int, panic_va: int, got_resolutions: Optional[d
                 path.append(hex(current))
                 break
             destination = operands.split(',', 1)[0]
+            if (mnemonic in _PANIC_PATH_ARITHMETIC or mnemonic.startswith('cmov')) and '[' not in operands:
+                arithmetic = True
+                continue
             if mnemonic not in _PANIC_PATH_SETUP:
                 return None
             # a panic argument parked in a stack slot until the shared call loads it:
@@ -495,7 +506,7 @@ def _loop_path(r2, cmp_va: int, instructions_safe_path: Optional[list[dict]],
                panic_va: int, got_resolutions: Optional[dict],
                max_instructions: int = 40, loop_reach: int = 0x400,
                top_instructions: int = 25, max_body: int = 400
-               ) -> Optional[tuple[list[dict], set[str]]]:
+               ) -> Optional[tuple[list[dict], set[str], set[str]]]:
     # the code from the cmp along the safe path to the first jump back to the cmp or
     # up to loop_reach bytes before it, followed by top_instructions at the jump
     # target. None if there is no such jump before a ret, or the jump back leads to
@@ -516,15 +527,36 @@ def _loop_path(r2, cmp_va: int, instructions_safe_path: Optional[list[dict]],
         # the loop is a base pointer or a constant, not the index.
         body = [i for i in r2_disassemble(r2, target, max_body) if i['va'] <= instruction['va']]
         varying = set()
+        # registers that may go up in the loop: every write but a decrease (`dec rax`,
+        # `sub rax, 1`, `add rax, -1`, `lea r15, [rdi - 1]; mov rdi, r15`)
+        rising = set()
+        one_less: dict[str, str] = {}   # r15 -> rdi after `lea r15, [rdi - 1]`
         for body_instruction in body:
-            destination = body_instruction['operands'].split(',', 1)[0]
-            if body_instruction['mnem'] in _NON_WRITING or '[' in destination \
-                    or body_instruction['mnem'].startswith('j'):
+            mnemonic = body_instruction['mnem']
+            parts = [part.strip() for part in body_instruction['operands'].split(',', 1)]
+            destination = parts[0]
+            if mnemonic in _NON_WRITING or '[' in destination or mnemonic.startswith('j'):
                 continue
-            varying |= extract_registers(destination)
-            if body_instruction['mnem'] in _IMPLICIT_CLOBBERS or body_instruction['mnem'] == 'call':
-                varying |= {'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11'}
-        return path[:position + 1] + r2_disassemble(r2, target, top_instructions), varying
+            written = extract_registers(destination)
+            varying |= written
+            if mnemonic in _IMPLICIT_CLOBBERS or mnemonic == 'call':
+                clobbered = {'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11'}
+                varying |= clobbered
+                rising |= clobbered
+            source = parts[1] if len(parts) == 2 else ''
+            lowered = re.fullmatch(r'\[\s*(\w+)\s*-\s*(0x[0-9a-f]+|\d+)\s*\]', source)
+            negative = re.fullmatch(r'0xffffffffffffff[0-9a-f]{2}', source)
+            decreasing = mnemonic == 'dec' \
+                or (mnemonic == 'sub' and re.fullmatch(r'(0x[0-9a-f]+|\d+)', source)) \
+                or (mnemonic == 'add' and negative) \
+                or (mnemonic == 'lea' and lowered and extract_registers(lowered.group(1)) == written) \
+                or (mnemonic == 'mov' and len(written) == 1
+                    and one_less.get(next(iter(extract_registers(source)), '')) == next(iter(written)))
+            if mnemonic == 'lea' and lowered and len(written) == 1:
+                one_less[next(iter(written))] = next(iter(extract_registers(lowered.group(1))), '')
+            if not decreasing:
+                rising |= written
+        return path[:position + 1] + r2_disassemble(r2, target, top_instructions), varying, rising
     return None
 
 
@@ -801,6 +833,8 @@ def _stack_slot(memory_operand: Optional[str]) -> Optional[str]:
 # instructions that move rsp, after which rsp-relative slot keys no longer
 # name the same memory
 _RSP_MOVERS = ('push', 'pop', 'call', 'ret', 'enter', 'leave')
+# instructions that copy the index, or start a counter from it, before the check
+_BEFORE_CHECK_COPIES = ('mov', 'lea', 'shl', 'imul', 'movzx', 'movsx', 'movsxd')
 
 
 def _in_index_position(memory_operand: str, register: str) -> bool:
@@ -823,7 +857,9 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                        instructions_after: list[dict],
                        instructions_before: Optional[list[dict]] = None,
                        skip_vas: Optional[set[int]] = None,
-                       loop_varying: Optional[set[str]] = None
+                       loop_varying: Optional[set[str]] = None,
+                       loop_rising: Optional[set[str]] = None,
+                       cmp_operands: Optional[list[str]] = None
                        ) -> tuple[Optional[dict], set[str]]:
     # find the first memory access, in instructions_after (the straight-line code after
     # the cmp), indexed by a register holding the checked value. returns
@@ -885,14 +921,119 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
         return bool(hit & derived) or any(_in_index_position(memory_operand, register)
                                           for register in plain)
 
+    # set when the checked register's last write before the cmp is a constant:
+    # `mov eax, 0x10; cmp rax, rcx` checks index 16 (see the access rule below)
+    constant_index: Optional[int] = None
+
     if instructions_before and 'length' in instructions_before[-1] \
             and instructions_before[-1]['va'] + instructions_before[-1]['length'] == cmp_va:
-        for previous in reversed(instructions_before):
-            if previous['mnem'] in _RSP_MOVERS or previous['mnem'] in COND_JUMPS or previous['mnem'] == 'jmp':
+        # copies of the index made before the check and still alive at the cmp:
+        # `mov rdi, r13; ...; cmp r13, rax; jae panic; mov r8b, [r10 + rdi]`, or a
+        # counter started from it: `lea rax, [r8 - 1]`, `mov rax, r12; shl rax, 4`.
+        # the access often uses the copy. followed forward from the index's last
+        # write before the cmp, also past conditional branches (loops often branch
+        # between the copy and the check).
+        #
+        # only copies of the index itself: of the first compared operand (never the
+        # length), made from a register (never a load: `mov rcx, [rax + 0x20]` is not
+        # a copy of rax), and a lea only with that one register (`lea rdi, [r9 + rax]`
+        # is a sum, not a copy). an index compared from memory has no copies.
+        index_operand = cmp_operands[0].lower() if cmp_operands else ''
+        index_registers = extract_registers(index_operand) if '[' not in index_operand else set()
+        start = 0
+        for position in range(len(instructions_before) - 1, -1, -1):
+            previous = instructions_before[position]
+            if previous['mnem'] in _RSP_MOVERS or previous['mnem'] == 'jmp':
+                start = position + 1
                 break
+            destination = previous['operands'].split(',', 1)[0]
+            if previous['mnem'] not in COND_JUMPS and previous['mnem'] not in _NON_WRITING \
+                    and '[' not in destination and extract_registers(destination) & index_registers:
+                start = position + 1
+                break
+        copies: set[str] = set()
+        for previous in instructions_before[start:] if index_registers else []:
             parts = previous['operands'].split(',', 1)
+            if previous['mnem'] in COND_JUMPS or previous['mnem'] in _NON_WRITING or '[' in parts[0]:
+                continue
+            destination_registers = extract_registers(parts[0]) - checked_registers
+            if not destination_registers:
+                continue
+            source = parts[1].strip() if len(parts) == 2 else ''
+            source_registers = extract_registers(source)
+            if previous['mnem'] == 'lea':
+                is_copy = len(source_registers) == 1 and source_registers & (index_registers | copies) \
+                    and _stack_slot(source) is None
+            elif previous['mnem'] in ('mov', 'movzx', 'movsx', 'movsxd'):
+                is_copy = '[' not in source and len(source_registers) == 1 \
+                    and bool(source_registers & (index_registers | copies))
+            elif previous['mnem'] in ('shl', 'imul'):
+                # `imul rcx, rdi, 0x230`, `shl rax, 4` on a fresh register
+                is_copy = '[' not in source and source_registers <= (index_registers | copies | destination_registers) \
+                    and bool(source_registers & (index_registers | copies))
+            else:
+                is_copy = False
+            if is_copy:
+                copies |= destination_registers
+                if previous['mnem'] != 'mov' or source_registers & derived:
+                    derived |= destination_registers
+                else:
+                    derived -= destination_registers
+            elif destination_registers & copies and previous['mnem'] in ('shl', 'imul', 'inc', 'dec') \
+                    and '[' not in source and not (previous['mnem'] == 'imul' and source.count(',') == 1):
+                # computed in place from the copy: `shl rax, 4`
+                derived |= destination_registers & copies
+            elif destination_registers & copies and previous['mnem'] in ('add', 'sub') \
+                    and re.fullmatch(r'(0x[0-9a-f]+|\d+)', source):
+                # the copy plus a constant: `add rax, 8`
+                derived |= destination_registers & copies
+            elif destination_registers & copies:
+                # overwritten, or mixed with another value
+                copies -= destination_registers
+                derived -= destination_registers
+        # in a loop, a copy that can go up from round to round while the index does
+        # not change is a counter of its own: `mov r13, rax; top: ...; lea r14, [r13 + 1];
+        # mov r13, r14`. one that only counts down from the checked index stays below
+        # it: `lea rax, [r8 - 1]; top: ...; dec rax`.
+        if loop_varying is not None:
+            copies = {copy for copy in copies
+                      if copy not in (loop_rising or set()) or index_registers & loop_varying}
+        related |= copies
+
+        # the register whose earlier value is followed through `add rdi, 2` (see below)
+        followed: Optional[str] = None
+        for previous in reversed(instructions_before):
+            # code after a conditional jump is reached by falling through it, so the
+            # scan goes on past one; not past a jmp, whose next instruction is only
+            # reached from somewhere else
+            if previous['mnem'] in _RSP_MOVERS or previous['mnem'] == 'jmp':
+                break
+            if previous['mnem'] in COND_JUMPS:
+                continue
+            parts = previous['operands'].split(',', 1)
+            if previous['mnem'] in ('inc', 'dec') and '[' not in parts[0]:
+                if followed is not None and extract_registers(parts[0]) == {followed}:
+                    continue
+                if followed is None and extract_registers(parts[0]) & checked_registers:
+                    # `lea rdi, [rdx + rsi]; inc rdi; cmp rdi, rbx`
+                    followed = next(iter(extract_registers(parts[0])))
+                    continue
             if len(parts) != 2:
                 continue
+            if followed is not None:
+                if '[' in parts[0] or extract_registers(parts[0]) != {followed}:
+                    continue
+                # the earlier write of the followed register: its ingredients count,
+                # or the stack slot it was loaded from
+                if previous['mnem'] in ('mov', 'movzx', 'movsx'):
+                    slot = _stack_slot(extract_bracket_operand(parts[1]))
+                    if slot:
+                        related_slots.add(slot)
+                if previous['mnem'] in ('lea', 'add') and _stack_slot(extract_bracket_operand(parts[1])) is None:
+                    related |= extract_registers(parts[1]) - {'rsp', 'rbp', 'rip'}
+                if previous['mnem'] == 'add' and _stack_slot(extract_bracket_operand(parts[1])) is None:
+                    continue
+                break
             if '[' in parts[0]:
                 # a store of the checked register between its last write and the
                 # cmp: `mov [rsp+0x10], rax; cmp rax, rcx` - the index is reloaded
@@ -908,12 +1049,41 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                 slot = _stack_slot(extract_bracket_operand(parts[1]))
                 if slot:
                     related_slots.add(slot)
+            if previous['mnem'] == 'mov' and re.fullmatch(r'\s*(0x[0-9a-f]+|\d+)\s*', parts[1]):
+                constant_index = int(parts[1], 0)
             # the compared value built from other registers: `lea r15, [r11 + rcx];
             # cmp r15, rsi` checks r11 + rcx, and the access often indexes with one
             # part (`[r12 + rcx]`). the stack and frame pointers are never parts.
-            if previous['mnem'] in ('lea', 'add') and _stack_slot(extract_bracket_operand(parts[1])) is None:
-                related |= extract_registers(parts[1]) - {'rsp', 'rbp', 'rip'}
+            if previous['mnem'] in ('lea', 'add', 'sub') and _stack_slot(extract_bracket_operand(parts[1])) is None:
+                if previous['mnem'] != 'sub':
+                    related |= extract_registers(parts[1]) - {'rsp', 'rbp', 'rip'}
+                # `lea rdi, [rdx + rsi]; add rdi, 2; cmp rdi, rbx` checks rdx + rsi + 2:
+                # the value before the add is an ingredient too, so its write is
+                # followed further back
+                if previous['mnem'] in ('add', 'sub'):
+                    followed = next(iter(extract_registers(parts[0])))
+                    continue
             break
+
+        # every other compared register's last write, for the stack-slot rule only:
+        # at o0 both values are loaded, `mov rax, [rsp + 0x40]; ...; mov rcx, [rcx + 8];
+        # cmp rax, rcx`, and the scan above stops at rcx. the index is reloaded from
+        # its slot after the check.
+        remaining = set(checked_registers)
+        for previous in reversed(instructions_before):
+            if previous['mnem'] in _RSP_MOVERS or previous['mnem'] == 'jmp' or not remaining:
+                break
+            parts = previous['operands'].split(',', 1)
+            if previous['mnem'] in COND_JUMPS or len(parts) != 2 or '[' in parts[0]:
+                continue
+            written = extract_registers(parts[0]) & remaining
+            if not written:
+                continue
+            remaining -= written
+            if previous['mnem'] in ('mov', 'movzx', 'movsx'):
+                slot = _stack_slot(extract_bracket_operand(parts[1]))
+                if slot:
+                    related_slots.add(slot)
 
     for instruction in instructions_after:
         mnemonic = instruction['mnem']
@@ -921,6 +1091,22 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
 
         if mnemonic in ('ret', 'ret_far', 'retn'):
             break
+        # padding: `nop word cs:[rax + rax]` reads nothing
+        if mnemonic == 'nop':
+            continue
+        constant_operand = extract_bracket_operand(operands)
+        if constant_index and constant_operand is not None and instruction['va'] not in skip_vas \
+                and _stack_slot(constant_operand) is None and 'rip' not in constant_operand \
+                and mnemonic != 'lea':
+            # a constant index is written into the address: `mov eax, 0x10; cmp rax,
+            # rcx; jae panic; mov rax, [rsp + 0xa8]; cmp byte [rax + 0x10], 0x20`.
+            # only the first element read after the check is considered, and only a
+            # plain `[base + offset]` with offset = index x element size.
+            match = re.fullmatch(r'\[\s*(\w+)\s*\+\s*(0x[0-9a-f]+|\d+)\s*\]', constant_operand.strip())
+            if match and len(extract_registers(constant_operand)) == 1 \
+                    and int(match.group(2), 0) in {constant_index * size for size in (1, 2, 4, 8)}:
+                return instruction, {f'constant index {hex(constant_index)}'}
+            constant_index = None
         # a cmp/test reads memory too: `cmp bl, byte [rdx + r8]` compares the
         # element itself, so an indexed operand with a related register is the
         # access. anything else in a cmp/test is a second comparison and is skipped.
@@ -985,8 +1171,10 @@ def trace_index_access(checked_registers: set[str], cmp_va: int,
                     derived -= destination_registers
                 else:
                     derived |= destination_registers
-            elif mnemonic in ('mov', 'lea', 'movzx', 'movsx'):
-                # dest fully overwritten from unrelated sources
+            elif mnemonic in ('mov', 'lea', 'movzx', 'movsx', 'movsxd') \
+                    or (mnemonic == 'imul' and source_text.count(',') == 1):
+                # dest fully overwritten from unrelated sources. the three-operand
+                # `imul rax, rdx, 0x38` writes rdx * 0x38 into rax and never reads rax
                 related -= destination_registers
                 derived -= destination_registers
             elif destination_related:
@@ -1004,7 +1192,10 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
                                instructions_before: Optional[list[dict]] = None,
                                instructions_safe_path: Optional[list[dict]] = None,
                                instructions_loop_path: Optional[list[dict]] = None,
-                               loop_varying: Optional[set[str]] = None) -> AxisResult:
+                               loop_varying: Optional[set[str]] = None,
+                               loop_rising: Optional[set[str]] = None,
+                               instructions_chained_path: Optional[list[dict]] = None,
+                               chained_check_registers: Optional[set[str]] = None) -> AxisResult:
     # axis 5: the register used in the cmp, or a value derived from it, indexes a
     # memory access after the cmp. see trace_index_access for what "derived"
     # covers.
@@ -1017,9 +1208,22 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
         return AxisResult('REGISTER_CONSISTENCY', False,
                           f"cannot parse register from: {cmp_instruction['operands']}")
 
+    operand_parts = [part.strip() for part in cmp_instruction['operands'].split(',')]
+
+    # a length read from memory comes from the stack frame: `cmp rdx, qword [rbp - 0x58]`.
+    # read through any other register, `cmp rdx, qword [rax - 0x58]`, it is a value at an
+    # unrelated address, and the check no longer bounds the index. in all 20,739 real
+    # checks of the rust 1.90 ground truth a memory length is `[rsp + c]` or `[rbp - c]`.
+    if len(operand_parts) == 2 and '[' in operand_parts[1]:
+        length_registers = extract_registers(extract_bracket_operand(operand_parts[1]) or '')
+        if length_registers - {'rsp', 'rbp'}:
+            return AxisResult('REGISTER_CONSISTENCY', False,
+                f"length read through {'/'.join(sorted(length_registers - {'rsp', 'rbp'}))}, "
+                f"not the stack frame: {cmp_instruction['operands']}")
+
     instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
                                    instructions_linear[1:], instructions_before,
-                                   loop_varying=loop_varying)
+                                   loop_varying=loop_varying, loop_rising=loop_rising, cmp_operands=operand_parts)
     # `cmp; jb .safe; jmp .panic`: the straight-line code after the cmp is the panic
     # path, and the access is at the jump target. instructions_safe_path is the code
     # up to the jump followed by the code at its target, set only when the
@@ -1027,7 +1231,17 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
     if instruction is None and instructions_safe_path:
         instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
                                        instructions_safe_path[1:], instructions_before,
-                                       loop_varying=loop_varying)
+                                       loop_varying=loop_varying, loop_rising=loop_rising, cmp_operands=operand_parts)
+    # two checks before the accesses (`a[i] = a[j]`): the access is on the safe side
+    # of the second check. see check_address.
+    if instruction is None and instructions_chained_path:
+        # the accesses there that use the second check's own registers are that
+        # check's, not this one's
+        instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
+                                       instructions_chained_path[1:], instructions_before,
+                                       loop_varying=loop_varying, loop_rising=loop_rising, cmp_operands=operand_parts)
+        if instruction is not None and hit & (chained_check_registers or set()):
+            instruction, hit = None, set()
     # check at the bottom of a loop, use at the top: `top: lea rcx, [r12 + r12*2]
     # ...; cmp r12, len; jae panic; ...; jne top`. instructions_loop_path is the code
     # from the cmp to the jump back, followed by the code at the top of the loop.
@@ -1036,7 +1250,7 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
     if instruction is None and instructions_loop_path and checked_registers & (loop_varying or set()):
         instruction, hit = trace_index_access(checked_registers, cmp_instruction['va'],
                                        instructions_loop_path[1:], instructions_before,
-                                       loop_varying=loop_varying)
+                                       loop_varying=loop_varying, loop_rising=loop_rising, cmp_operands=operand_parts)
     if instruction is not None:
         return AxisResult('REGISTER_CONSISTENCY', True,
             f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_registers))}) "
@@ -1288,10 +1502,14 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     if access_instruction:
         access_operands = access_instruction['operands'].lower()
         if scale == 1:
-            displacement_match = re.search(r'\+\s*(0x[0-9a-f]+|\d+)\s*\]', access_operands)
+            # the offset can be negative: rbp-based buffers sit below rbp, as in
+            # `[rbp + rdi - 0x88]`. reading only `+ 0x..` took that as offset 0 and
+            # made a 128-byte buffer look like it reached past the frame.
+            displacement_match = re.search(r'([+-])\s*(0x[0-9a-f]+|\d+)\s*\]', access_operands)
             if displacement_match:
-                raw = displacement_match.group(1)
-                base_offset = int(raw, 16) if raw.startswith('0x') else int(raw)
+                raw = displacement_match.group(2)
+                displacement = int(raw, 16) if raw.startswith('0x') else int(raw)
+                base_offset = displacement if displacement_match.group(1) == '+' else -displacement
         else:
             match = re.search(r'\*(?:0x[0-9a-f]+|\d+)\s*([+-])\s*(0x[0-9a-f]+|\d+)', access_operands)
             if match:
@@ -1368,7 +1586,7 @@ def check_address(r2, file_offset: int, segments: list,
 
     instructions_forward   = _follow_jumps(r2, cmp_va)
     instructions_linear = r2_disassemble(r2, cmp_va, 15)
-    instructions_backward   = r2_disassemble_back(r2, cmp_va, 10)
+    instructions_backward   = r2_disassemble_back(r2, cmp_va, 20)
 
     if not instructions_forward:
         return CheckResult(cmp_va, 'UNRESOLVABLE',
@@ -1450,16 +1668,41 @@ def check_address(r2, file_offset: int, segments: list,
                               if instruction['va'] <= check_jump['va']]
                 instructions_safe_path = up_to_jump + r2_disassemble(r2, check_jump['jump'], 20)
 
+    # a second check right after this one, before the accesses: `cmp r12, rbx; jae
+    # panic; cmp r15, rbx; jb ok; <panic>; ok: mov dl, [r14 + r12]`. the path then goes
+    # on at the safe side of the second check.
+    instructions_chained_path, chained_check_registers = None, None
+    if cmp_instruction is not None and panic_va is not None:
+        path = instructions_safe_path or instructions_linear
+        first_jump = next((position for position, instruction in enumerate(path[1:6], 1)
+                           if instruction['mnem'] in COND_JUMPS), None)
+        if first_jump is not None:
+            following = path[first_jump + 1: first_jump + 4]
+            for position, instruction in enumerate(following[:-1]):
+                second_jump = following[position + 1]
+                if instruction['mnem'] in ('cmp', 'test') and second_jump['mnem'] in COND_JUMPS \
+                        and second_jump.get('jump') is not None:
+                    fall_through_va = second_jump['va'] + second_jump['length']
+                    if (_walk_to_panic(r2, fall_through_va, panic_va, got_resolutions)
+                            and not _walk_to_panic(r2, second_jump['jump'], panic_va, got_resolutions)):
+                        instructions_chained_path = path[:first_jump + 1 + position + 2] \
+                            + r2_disassemble(r2, second_jump['jump'], 20)
+                        chained_check_registers = extract_registers(instruction['operands'])
+                    break
+
     # the loop the check sits in, if the safe path jumps back to the cmp or a bit
     # before it: the use of the index can be at the top of the loop
-    instructions_loop_path, loop_varying = None, None
+    instructions_loop_path, loop_varying, loop_rising = None, None, None
     if cmp_instruction is not None and panic_va is not None:
         loop = _loop_path(r2, cmp_instruction['va'], instructions_safe_path, panic_va, got_resolutions)
         if loop is not None:
-            instructions_loop_path, loop_varying = loop
+            instructions_loop_path, loop_varying, loop_rising = loop
 
     ax5 = axis_register_consistency(cmp_instruction, instructions_linear, instructions_backward,
-                                    instructions_safe_path, instructions_loop_path, loop_varying)
+                                    instructions_safe_path, instructions_loop_path, loop_varying,
+                                    instructions_chained_path=instructions_chained_path,
+                                    chained_check_registers=chained_check_registers,
+                                    loop_rising=loop_rising)
 
     # ja/jnbe accept the bound itself, so stride needs to know which
     jump_mnemonic = jump_instruction['mnem'] if jump_instruction else ''
