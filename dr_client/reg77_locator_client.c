@@ -24,6 +24,7 @@ static file_t hits_log;
 static uint64 hit_count = 0;
 static uint64 load_base = 0;
 static void *visit_lock;
+static void *log_lock;   // held for each whole write to the log, so threads never interleave
 
 #define MAX_WATCHED_ADDRS 256
 
@@ -31,6 +32,12 @@ static app_pc watched_addrs[MAX_WATCHED_ADDRS];
 static int    watch_count = 0;
 
 static void event_exit(void);
+
+static void log_write(const char *buf, size_t len) {
+    dr_mutex_lock(log_lock);
+    dr_write_file(hits_log, buf, len);
+    dr_mutex_unlock(log_lock);
+}
 static dr_emit_flags_t event_bb(void *drcontext, void *tag,
                                 instrlist_t *bb, instr_t *instr,
                                 bool for_trace, bool translating,
@@ -68,7 +75,7 @@ static void wrap_malloc_post(void *wrapcxt, void *user_data) {
         "[heap] ALLOC malloc ptr=0x%llx bytes=%llu\n",
         (unsigned long long)(uintptr_t)ptr,
         (unsigned long long)sz);
-    dr_write_file(hits_log, buf, (size_t)len);
+    log_write(buf, (size_t)len);
 }
 
 static void wrap_calloc_pre(void *wrapcxt, void **user_data) {
@@ -86,7 +93,7 @@ static void wrap_calloc_post(void *wrapcxt, void *user_data) {
         "[heap] ALLOC calloc ptr=0x%llx bytes=%llu\n",
         (unsigned long long)(uintptr_t)ptr,
         (unsigned long long)sz);
-    dr_write_file(hits_log, buf, (size_t)len);
+    log_write(buf, (size_t)len);
 }
 
 typedef struct { void *old_ptr; size_t new_sz; } realloc_pre_t;
@@ -108,7 +115,7 @@ static void wrap_realloc_post(void *wrapcxt, void *user_data) {
         (unsigned long long)(uintptr_t)d->old_ptr,
         (unsigned long long)(uintptr_t)new_ptr,
         (unsigned long long)d->new_sz);
-    dr_write_file(hits_log, buf, (size_t)len);
+    log_write(buf, (size_t)len);
     dr_global_free(d, sizeof(realloc_pre_t));
 }
 
@@ -119,7 +126,47 @@ static void wrap_free_pre(void *wrapcxt, void **user_data) {
     int len = dr_snprintf(buf, sizeof(buf),
         "[heap] FREE ptr=0x%llx\n",
         (unsigned long long)(uintptr_t)ptr);
-    dr_write_file(hits_log, buf, (size_t)len);
+    log_write(buf, (size_t)len);
+}
+
+// posix_memalign(&ptr, align, size) and aligned_alloc(align, size). rust's
+// system allocator uses posix_memalign for types aligned above 16 bytes.
+typedef struct { void **out; size_t size; } memalign_pre_t;
+
+static void wrap_posix_memalign_pre(void *wrapcxt, void **user_data) {
+    memalign_pre_t *d = dr_global_alloc(sizeof(memalign_pre_t));
+    d->out  = (void **)drwrap_get_arg(wrapcxt, 0);
+    d->size = (size_t)drwrap_get_arg(wrapcxt, 2);
+    *user_data = d;
+}
+
+static void wrap_posix_memalign_post(void *wrapcxt, void *user_data) {
+    memalign_pre_t *d = (memalign_pre_t *)user_data;
+    void *ptr = NULL;
+    if ((int)(intptr_t)drwrap_get_retval(wrapcxt) == 0 && d->out != NULL
+            && dr_safe_read(d->out, sizeof(ptr), &ptr, NULL) && ptr != NULL && d->size != 0) {
+        char buf[128];
+        int len = dr_snprintf(buf, sizeof(buf),
+            "[heap] ALLOC posix_memalign ptr=0x%llx bytes=%llu\n",
+            (unsigned long long)(uintptr_t)ptr, (unsigned long long)d->size);
+        log_write(buf, (size_t)len);
+    }
+    dr_global_free(d, sizeof(memalign_pre_t));
+}
+
+static void wrap_aligned_alloc_pre(void *wrapcxt, void **user_data) {
+    *user_data = (void *)(uintptr_t)(size_t)drwrap_get_arg(wrapcxt, 1);
+}
+
+static void wrap_aligned_alloc_post(void *wrapcxt, void *user_data) {
+    void *ptr = drwrap_get_retval(wrapcxt);
+    size_t sz = (size_t)(uintptr_t)user_data;
+    if (!ptr || sz == 0) return;
+    char buf[128];
+    int len = dr_snprintf(buf, sizeof(buf),
+        "[heap] ALLOC aligned_alloc ptr=0x%llx bytes=%llu\n",
+        (unsigned long long)(uintptr_t)ptr, (unsigned long long)sz);
+    log_write(buf, (size_t)len);
 }
 
 // libc arrives after the client starts, so hooking happens here rather than in
@@ -131,15 +178,19 @@ static void module_load_event(void *drcontext, const module_data_t *mod, bool lo
         app_pc calloc_pc  = (app_pc)dr_get_proc_address(mod->handle, "calloc");
         app_pc realloc_pc = (app_pc)dr_get_proc_address(mod->handle, "realloc");
         app_pc free_pc    = (app_pc)dr_get_proc_address(mod->handle, "free");
+        app_pc memalign_pc = (app_pc)dr_get_proc_address(mod->handle, "posix_memalign");
+        app_pc aligned_pc  = (app_pc)dr_get_proc_address(mod->handle, "aligned_alloc");
 
         if (malloc_pc)  drwrap_wrap(malloc_pc,  wrap_malloc_pre,  wrap_malloc_post);
         if (calloc_pc)  drwrap_wrap(calloc_pc,  wrap_calloc_pre,  wrap_calloc_post);
         if (realloc_pc) drwrap_wrap(realloc_pc, wrap_realloc_pre, wrap_realloc_post);
         if (free_pc)    drwrap_wrap(free_pc,     wrap_free_pre,    NULL);
+        if (memalign_pc) drwrap_wrap(memalign_pc, wrap_posix_memalign_pre, wrap_posix_memalign_post);
+        if (aligned_pc)  drwrap_wrap(aligned_pc,  wrap_aligned_alloc_pre,  wrap_aligned_alloc_post);
 
         char buf[128];
         int len = dr_snprintf(buf, sizeof(buf), "[heap] hooked libc @ %s\n", name);
-        dr_write_file(hits_log, buf, (size_t)len);
+        log_write(buf, (size_t)len);
     }
 }
 
@@ -269,6 +320,7 @@ static void log_hit(uint64 addr) {
     mc.flags = DR_MC_INTEGER | DR_MC_CONTROL;
     dr_get_mcontext(drcontext, &mc);
 
+    dr_mutex_lock(log_lock);   // the whole block, released at the end
     ++hit_count;
 
     char header[256];
@@ -312,6 +364,7 @@ static void log_hit(uint64 addr) {
         dr_write_file(hits_log, line, strlen(line));
         scan = next;
     }
+    dr_mutex_unlock(log_lock);
 }
 
 // instrumentation is a single address comparison: if this instruction is one we
@@ -333,6 +386,7 @@ DR_EXPORT void dr_client_main(client_id_t id, int argc, const char *argv[]) {
     drmgr_init();
     drwrap_init();
     visit_lock = dr_mutex_create();
+    log_lock   = dr_mutex_create();
 
     hits_log = dr_open_file(client_file("reg77_hits.log"),
                             DR_FILE_WRITE_OVERWRITE | DR_FILE_ALLOW_LARGE);
@@ -348,7 +402,7 @@ DR_EXPORT void dr_client_main(client_id_t id, int argc, const char *argv[]) {
         file_t wf = dr_open_file(client_file("watch_addrs.txt"), DR_FILE_READ);
         DR_ASSERT(wf != INVALID_FILE);
 
-        char wbuf[2048];
+        static char wbuf[16384];   // 256 addresses of up to 19 characters, with room
         int n = (int)dr_read_file(wf, wbuf, sizeof(wbuf) - 1);
         dr_close_file(wf);
         if (n > 0) {
@@ -390,6 +444,7 @@ static void event_exit(void) {
     dr_write_file(hits_log, buf, (size_t)len);
     dr_close_file(hits_log);
     dr_mutex_destroy(visit_lock);
+    dr_mutex_destroy(log_lock);
     drwrap_exit();
     drmgr_exit();
 }

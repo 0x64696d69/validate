@@ -88,6 +88,76 @@ def parse_heap_from_dr_log(log_path: str, hit_index: int) -> dict[int, int]:
     return live
 
 
+class DrTrace:
+    # one dynamorio log for a whole run of the program: every firing of every
+    # watched address in order, with the allocations made in between. each check
+    # picks its own entries, so one run serves all the checks of a binary.
+    def __init__(self, log_path: str):
+        self.load_base = 0
+        self.events = []  # ('alloc', ptr, size) / ('free', ptr) / ('hit', static_va, registers)
+        registers = None
+        with open(log_path, errors='replace') as handle:
+            for line in handle:
+                match = re.match(r'load_base=(0x[0-9a-fA-F]+)', line)
+                if match:
+                    self.load_base = int(match.group(1), 16)
+                    continue
+                match = re.search(r'\[#\d+\] hit at (0x[0-9a-fA-F]+)', line)
+                if match:
+                    registers = {}
+                    self.events.append(('hit', int(match.group(1), 16) - self.load_base, registers))
+                    continue
+                if registers is not None:
+                    match = re.match(r'\s+(\w+)\s*=\s*(\d+)', line)
+                    if match:
+                        registers[match.group(1)] = int(match.group(2))
+                        continue
+                    if line.strip() == '---':
+                        registers = None
+                        continue
+                match = re.search(r'\[heap\] ALLOC \S+ ptr=(0x[0-9a-f]+) bytes=(\d+)', line)
+                if match:
+                    self.events.append(('alloc', int(match.group(1), 16), int(match.group(2))))
+                    continue
+                match = re.search(r'\[heap\] REALLOC old=(0x[0-9a-f]+) new=(0x[0-9a-f]+) bytes=(\d+)', line)
+                if match:
+                    self.events.append(('free', int(match.group(1), 16)))
+                    self.events.append(('alloc', int(match.group(2), 16), int(match.group(3))))
+                    continue
+                match = re.search(r'\[heap\] FREE ptr=(0x[0-9a-f]+)', line)
+                if match:
+                    self.events.append(('free', int(match.group(1), 16)))
+
+    def hits(self, static_va: int) -> int:
+        return sum(1 for event in self.events if event[0] == 'hit' and event[1] == static_va)
+
+    def lookup(self, cmp_va: int, access_va: Optional[int] = None) -> Optional[dict]:
+        # the last firing of the cmp that was followed by the access (before the cmp
+        # fired again), else the last firing of the cmp. the last one: in a loop it
+        # has the largest index, and by then the array has its final size.
+        last_cmp, last_pair, open_cmp = None, None, None
+        for position, event in enumerate(self.events):
+            if event[0] != 'hit':
+                continue
+            if event[1] == cmp_va:
+                last_cmp = open_cmp = position
+            elif access_va is not None and event[1] == access_va and open_cmp is not None:
+                last_pair = (open_cmp, position)
+                open_cmp = None
+        if last_cmp is None:
+            return None
+        cmp_position, access_position = last_pair if last_pair else (last_cmp, None)
+        blocks = {}
+        for event in self.events[:access_position if access_position is not None else cmp_position]:
+            if event[0] == 'alloc':
+                blocks[event[1]] = event[2]
+            elif event[0] == 'free':
+                blocks.pop(event[1], None)
+        return {'cmp_registers': self.events[cmp_position][2],
+                'access_registers': self.events[access_position][2] if access_position is not None else None,
+                'blocks': blocks, 'cmp_hits': self.hits(cmp_va)}
+
+
 def parse_got_from_dr_log(log_path: str, hit_index: int) -> dict[int, int]:
     # [got] lines for hit #N -> {got_slot_va: resolved_file_off}.
     #
@@ -1381,36 +1451,202 @@ def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
     return result
 
 
-def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
-                           instructions_forward: list[dict],
-                           frame_size: Optional[int] = None,
-                           dr_registers: dict = None,
-                           jump_mnemonic: str = '',
-                           alloc_table: dict = None) -> AxisResult:
-    # axis 6: scale * bound fits within the allocation or stack frame.
-    if cmp_instruction is None:
-        return AxisResult('STRIDE_CONTAINED', None,
-                          'skipped - cmp instruction not identified')
+_ACCESS_WIDTHS = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32}
 
-    operands = cmp_instruction['operands'].lower()
-    match = re.search(r'0x([0-9a-f]+)', operands)
-    bound = int(match.group(1), 16) if match else None
-    if bound is None:
-        match = re.search(r',\s*(\d+)$', operands)
-        bound = int(match.group(1)) if match else None
-    if bound is None and dr_registers:
-        match = re.search(r',\s*([a-z0-9]+)$', operands)
-        if match:
-            bound = dr_registers.get(match.group(1))
-    if bound is None:
-        return AxisResult('STRIDE_CONTAINED', None,
-                          'skipped - no bound available (cmp reg,reg without DR log)')
-    if jump_mnemonic in ('ja', 'jnbe'):
-        bound += 1
 
+def _element_size_mismatch(access_instruction: Optional[dict], scale: Optional[int]) -> Optional[str]:
+    # see axis_stride_contained: a reason when the access does not move one element
+    if access_instruction is None or not scale or scale < 2 or access_instruction['mnem'] == 'lea':
+        return None
+    operands = access_instruction['operands'].lower()
+    content = (extract_bracket_operand(operands) or '').strip('[]')
+    if not re.search(r'\*\s*' + str(scale) + r'\b', content):
+        return None
+    width_match = re.search(r'\b(byte|word|dword|qword|xmmword|ymmword)\b', operands)
+    if not width_match:
+        return None
+    width = _ACCESS_WIDTHS[width_match.group(1)]
+    if width > scale:
+        return (f"access moves {width} bytes per {scale}-byte element (overlaps the next one): "
+                f"{access_instruction['mnem']} {access_instruction['operands']} @ {hex(access_instruction['va'])}")
+    displacement_match = re.search(r'\*\s*\d+\s*([+-])\s*(0x[0-9a-f]+|\d+)\s*$', content)
+    displacement = int(displacement_match.group(2), 0) if displacement_match else 0
+    is_store = '[' in operands.split(',', 1)[0] and access_instruction['mnem'] not in ('cmp', 'test', 'bt')
+    if width < scale and displacement % scale == 0 and not is_store:
+        return (f"load of {width} bytes per {scale}-byte element, not at a field offset: "
+                f"{access_instruction['mnem']} {access_instruction['operands']} @ {hex(access_instruction['va'])}")
+    return None
+
+
+def _saved_register_bytes(r2, va: int) -> Optional[int]:
+    # bytes of registers the function pushes right after `push rbp; mov rbp, rsp`.
+    # they sit just below rbp, so rbp-based locals end below them.
+    raw = bytes.fromhex(r2.cmd(f'p8 8192 @ {max(va - 8192, 0)}').strip() or '00')
+    start = raw.rfind(bytes.fromhex('554889e5'))
+    if start < 0:
+        return None
+    pushes = 0
+    for instruction in r2_disassemble(r2, max(va - 8192, 0) + start + 4, 8):
+        if instruction['mnem'] != 'push':
+            break
+        pushes += 1
+    return 8 * pushes
+
+
+def _compared_index_shift(cmp_instruction: dict, index_register: str,
+                          instructions_backward: Optional[list[dict]]) -> Optional[int]:
+    # the compared value as the access index minus a constant: `lea rdi, [r15 - 0x31];
+    # cmp rdi, 0x19` before `[rbp + r15*4 - 0x204]`. returns that constant (0 when the
+    # index itself is compared), or None when the relation is not that simple.
+    compared = next(iter(extract_registers(cmp_instruction['operands'].split(',', 1)[0])), None)
+    if compared == index_register:
+        return 0
+    for instruction in reversed((instructions_backward or [])[-6:]):
+        destination = instruction['operands'].split(',', 1)[0]
+        if compared in extract_registers(destination) and '[' not in destination:
+            match = re.fullmatch(r'\[([a-z0-9]+) ([+-]) (0x[0-9a-f]+|\d+)\]',
+                                 (extract_bracket_operand(instruction['operands']) or '').lower())
+            if instruction['mnem'] == 'lea' and match and index_register in extract_registers(match.group(1)):
+                return int(match.group(3), 0) * (1 if match.group(2) == '-' else -1)
+            return None
+    return None
+
+
+# sibling checks: other checks in the same function guarding the same array. the
+# compiler uses one element size and one bound for an array, so a check that differs
+# from its siblings was changed. in the rust 1.90 ground truth, 1,020 real checks have
+# siblings (540 by element size, 480 by constant bound) and none differs.
+_SIBLING_CACHE: dict = {}
+
+
+def _sibling_destinations(instruction: dict) -> set:
+    destination = instruction['operands'].split(',', 1)[0]
+    return set() if '[' in destination else extract_registers(destination)
+
+
+def _sibling_describe(forward: list[dict], backward: list[dict]) -> Optional[dict]:
+    # the check at forward[0]: what it compares, where the array pointer comes from,
+    # the access displacement and the element size (multiplications included)
+    cmp_instruction = forward[0]
+    if cmp_instruction['mnem'] != 'cmp' or len(forward) < 3 or not forward[1]['mnem'].startswith('j'):
+        return None
+    parts = [part.strip() for part in cmp_instruction['operands'].lower().split(',')]
+    if len(parts) != 2:
+        return None
+    index = next(iter(extract_registers(parts[0])), None)
+    if index is None or '[' in parts[0]:
+        return None
+    constant = re.fullmatch(r'(0x[0-9a-f]+|\d+)', parts[1])
+    if constant:
+        length, bound = None, int(constant.group(1), 0)
+    elif '[' in parts[1]:
+        length, bound = extract_bracket_operand(parts[1]), None
+    else:
+        return None
+    multiplier, tracked = 1, {index}
+    pointer_source = {}
+    for instruction in backward[-6:]:
+        slot = re.fullmatch(r'(qword ptr |qword )?\[(rbp|rsp) [+-] (0x[0-9a-f]+|\d+)\]',
+                            instruction['operands'].split(',', 1)[-1].strip().lower())
+        if instruction['mnem'] == 'mov' and slot:
+            for register in _sibling_destinations(instruction):
+                pointer_source[register] = instruction['operands'].split(',', 1)[1].strip()
+        else:
+            for register in _sibling_destinations(instruction):
+                pointer_source.pop(register, None)
+    for instruction in forward[2:14]:
+        operands = instruction['operands'].lower()
+        content = (extract_bracket_operand(operands) or '').strip('[]')
+        scaled = re.fullmatch(r'([a-z0-9]+) \+ ([a-z0-9]+)\*(\d+)(?: ([+-]) (0x[0-9a-f]+|\d+))?', content)
+        if instruction['mnem'] == 'lea' and scaled and scaled.group(1) == scaled.group(2) \
+                and extract_registers(scaled.group(1)) & tracked and not scaled.group(4):
+            tracked = _sibling_destinations(instruction)
+            multiplier *= int(scaled.group(3)) + 1
+            continue
+        if instruction['mnem'] == 'shl' and _sibling_destinations(instruction) & tracked:
+            shift = re.search(r',\s*(\d+|0x[0-9a-f]+)$', operands)
+            if shift:
+                multiplier *= 1 << int(shift.group(1), 0)
+                continue
+        if instruction['mnem'] == 'imul' and operands.count(',') == 2 \
+                and extract_registers(operands.split(',')[1]) & tracked:
+            tracked = _sibling_destinations(instruction)
+            multiplier *= int(operands.split(',')[2].strip(), 0)
+            continue
+        if scaled and extract_registers(scaled.group(2)) & tracked:
+            base = next(iter(extract_registers(scaled.group(1))), None)
+            displacement = int(scaled.group(5), 0) * (1 if scaled.group(4) == '+' else -1) if scaled.group(5) else 0
+            return {'length': length, 'bound': bound,
+                    'source': pointer_source.get(base, 'reg:' + str(base)),
+                    'displacement': displacement, 'element': multiplier * int(scaled.group(3))}
+        if instruction['mnem'] == 'mov' and re.fullmatch(
+                r'[a-z0-9]+, qword \[(rbp|rsp) [+-] (0x[0-9a-f]+|\d+)\]', operands):
+            for register in _sibling_destinations(instruction):
+                pointer_source[register] = operands.split(',', 1)[1].strip()
+            continue
+        if _sibling_destinations(instruction) & tracked or instruction['mnem'] in ('call', 'ret') \
+                or instruction['mnem'].startswith('jmp'):
+            return None
+    return None
+
+
+def _sibling_checks(r2, va: int) -> Optional[dict]:
+    # every describable cmp of the function holding va (rbp frames: from `push rbp;
+    # mov rbp, rsp` to the next one), keyed by address
+    raw = bytes.fromhex(r2.cmd(f'p8 8192 @ {max(va - 8192, 0)}').strip() or '00')
+    found = raw.rfind(bytes.fromhex('554889e5'))
+    if found < 0:
+        return None
+    start = max(va - 8192, 0) + found
+    key = (_CURRENT_BINARY_PATH, start)
+    if key in _SIBLING_CACHE:
+        return _SIBLING_CACHE[key]
+    code = []
+    for instruction in r2_disassemble(r2, start, 6000):
+        if instruction['va'] > start and instruction['mnem'] == 'push' and instruction['operands'] == 'rbp':
+            break
+        code.append(instruction)
+        if instruction['va'] > va and instruction['mnem'].startswith('ret') and len(code) > 50 \
+                and instruction['va'] > va + 4096:
+            break
+    checks = {}
+    for position, instruction in enumerate(code):
+        if instruction['mnem'] == 'cmp':
+            description = _sibling_describe(code[position:position + 16], code[max(0, position - 6):position])
+            if description:
+                checks[instruction['va']] = description
+    _SIBLING_CACHE[key] = checks
+    return checks
+
+
+def _sibling_disagreement(r2, va: int) -> Optional[str]:
+    # a reason when this check's element size or bound differs from every sibling's
+    checks = _sibling_checks(r2, va)
+    me = checks.get(va) if checks else None
+    if not me or me['source'].startswith('reg:'):
+        return None
+    siblings = [description for other, description in checks.items()
+                if other != va and description['source'] == me['source']]
+    if me['length'] is not None:
+        siblings = [description for description in siblings if description['length'] == me['length']]
+        if siblings and me['element'] not in {description['element'] for description in siblings}:
+            return (f"element size {me['element']} differs from {len(siblings)} other check(s) of the same "
+                    f"array (length {me['length']}, pointer {me['source']}): "
+                    f"{sorted({description['element'] for description in siblings})}")
+        return None
+    siblings = [description for description in siblings if description['bound'] is not None
+                and description['displacement'] == me['displacement'] and description['element'] == me['element']]
+    if siblings and me['bound'] not in {description['bound'] for description in siblings}:
+        return (f"bound {hex(me['bound'])} differs from {len(siblings)} other check(s) of the same array "
+                f"(pointer {me['source']}, offset {me['displacement']}, element {me['element']}): "
+                f"{sorted(hex(description['bound']) for description in siblings)}")
+    return None
+
+
+def _stride_access(cmp_instruction: dict, instructions_forward: list[dict]) -> tuple[Optional[int], Optional[int]]:
+    # the indexed access after the cmp, and its element size: (scale, access_va)
     scale = None
     access_va = None
-    operands_lower = ''
     
     # find scale first: look for explicit scaling (scale*...)
     for instruction in instructions_forward[1:]:
@@ -1442,12 +1678,159 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                         access_va = instruction['va']
                         break
 
+    return scale, access_va
+
+
+def _stride_runtime(cmp_instruction: dict, cmp_va: int, access_instruction: Optional[dict],
+                    instructions_forward: list[dict], scale: int, jump_mnemonic: str,
+                    dr_trace: Optional['DrTrace'], dr_registers: Optional[dict],
+                    alloc_table: Optional[dict]):
+    # heap arrays, with a dynamorio log: does bound * scale fit in the block the
+    # array's pointer points into? returns an AxisResult when it can decide, else
+    # a short reason why not (or None without any log).
+    if access_instruction is None:
+        return None
+    entry = None
+    if dr_trace is not None:
+        entry = dr_trace.lookup(cmp_va, access_instruction['va'])
+        if entry is None:
+            return 'the check never ran'
+    elif dr_registers and alloc_table:
+        entry = {'cmp_registers': dr_registers, 'access_registers': None,
+                 'blocks': alloc_table, 'cmp_hits': None}
+    if entry is None:
+        return None
+    cmp_registers = entry['cmp_registers']
+
+    # the bound: a constant, or the larger of the two compared registers. at a
+    # firing that passed the check the length is the larger one, whichever side
+    # of the cmp it is on.
+    parts = [part.strip() for part in cmp_instruction['operands'].lower().split(',')]
+    if len(parts) != 2 or '[' in cmp_instruction['operands']:
+        return 'bound read from memory, not in the log'
+    constant = re.fullmatch(r'(0x[0-9a-f]+|\d+)', parts[1])
+    if constant:
+        bound = int(constant.group(1), 0)
+        if jump_mnemonic in ('ja', 'jnbe'):
+            bound += 1
+    else:
+        values = []
+        for part in parts:
+            family = extract_registers(part)
+            if len(family) != 1 or next(iter(family)) not in cmp_registers:
+                return f'no runtime value for {part}'
+            value = cmp_registers[next(iter(family))]
+            if re.fullmatch(r'e[a-z]{2}|r\d+d', part):
+                value &= 0xffffffff
+            values.append(value)
+        bound = max(values)
+
+    # the array's pointer: the base register at the access; at the cmp only if
+    # nothing in between writes it
+    content = (extract_bracket_operand(access_instruction['operands']) or '').strip('[]').lower()
+    base_match = re.match(r'\s*([a-z0-9]+)', content)
+    if not base_match:
+        return None
+    base_register = next(iter(extract_registers(base_match.group(1))), None)
+    registers = entry['access_registers']
+    if registers is None:
+        between = []
+        for instruction in instructions_forward[1:]:
+            if instruction['va'] == access_instruction['va']:
+                break
+            between.append(instruction)
+        if any(instruction['mnem'] == 'call' or base_register in extract_registers(
+                instruction['operands'].split(',', 1)[0]) for instruction in between):
+            return f'the access never ran and {base_register} changes after the cmp'
+        registers = cmp_registers
+    pointer = registers.get(base_register)
+    if pointer is None:
+        return None
+    displacement = 0
+    displacement_match = re.search(r'([+-])\s*(0x[0-9a-f]+|\d+)\s*$', content)
+    if displacement_match:
+        displacement = int(displacement_match.group(2), 0) * (1 if displacement_match.group(1) == '+' else -1)
+
+    block = next(((start, size) for start, size in entry['blocks'].items()
+                  if start <= pointer < start + size), None)
+    if block is None:
+        return f'{base_register} is not in a tracked heap block'
+    start, size = block
+    room = start + size - pointer
+    reach = displacement + bound * scale
+    passed = reach <= room
+    hits = f", cmp ran {entry['cmp_hits']}x" if entry['cmp_hits'] is not None else ''
+    return AxisResult('STRIDE_CONTAINED', passed,
+        f"runtime: bound={bound} * scale={scale}" + (f" {displacement:+d}" if displacement else '')
+        + f" = {reach} {'<=' if passed else '>'} {room} bytes left in a {size}-byte block"
+        + f" @ {hex(access_instruction['va'])}{hits}")
+
+
+def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
+                           instructions_forward: list[dict],
+                           frame_size: Optional[int] = None,
+                           dr_registers: dict = None,
+                           jump_mnemonic: str = '',
+                           alloc_table: dict = None,
+                           dr_trace: Optional['DrTrace'] = None,
+                           instructions_backward: Optional[list[dict]] = None,
+                           saved_register_bytes=None,
+                           sibling_disagreement=None) -> AxisResult:
+    # axis 6: scale * bound fits within the allocation or stack frame.
+    if cmp_instruction is None:
+        return AxisResult('STRIDE_CONTAINED', None,
+                          'skipped - cmp instruction not identified')
+
+    sibling = sibling_disagreement() if callable(sibling_disagreement) else None
+    if sibling:
+        return AxisResult('STRIDE_CONTAINED', False, sibling)
+
+    operands = cmp_instruction['operands'].lower()
+    match = re.search(r'0x([0-9a-f]+)', operands)
+    bound = int(match.group(1), 16) if match else None
+    if bound is None:
+        match = re.search(r',\s*(\d+)$', operands)
+        bound = int(match.group(1)) if match else None
+    if bound is None and dr_registers:
+        match = re.search(r',\s*([a-z0-9]+)$', operands)
+        if match:
+            bound = dr_registers.get(match.group(1))
+    # a missing bound is decided after the access is found: the element-size check
+    # below does not need one
+    if bound is not None and jump_mnemonic in ('ja', 'jnbe'):
+        bound += 1
+
+    scale, access_va = _stride_access(cmp_instruction, instructions_forward)
+    operands_lower = ''
+
     if scale is None:
         return AxisResult('STRIDE_CONTAINED', None,
                           'skipped - no indexed access found after cmp')
 
-    total = scale * bound
     access_instruction = next((i for i in instructions_forward[1:] if i['va'] == access_va), None)
+
+    # the bytes the access moves against the element size. a compiled array access
+    # moves exactly one element (5,239 of the 5,250 scaled accesses with a size in
+    # the rust 1.90 ground truth). more than one element overlaps the next one; a
+    # load of less than one element at an offset that is a whole number of elements
+    # reads part of an element that is not a struct field, which no real check does
+    # (the 6 such accesses there are all stores of a pair's first half).
+    size_mismatch = _element_size_mismatch(access_instruction, scale)
+    if size_mismatch:
+        return AxisResult('STRIDE_CONTAINED', False, size_mismatch)
+
+    if bound is None and dr_trace is None:
+        return AxisResult('STRIDE_CONTAINED', None,
+                          'skipped - no bound available (cmp reg,reg without DR log)')
+    if bound is None:
+        # a register bound: only the runtime values can say
+        runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
+                                  scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
+        if isinstance(runtime, AxisResult):
+            return runtime
+        return AxisResult('STRIDE_CONTAINED', None,
+                          f"skipped - no bound available (cmp reg,reg); runtime: {runtime}")
+    total = scale * bound
     
     # is the base of [...] rsp or rbp? only the base counts - [rax + rcx] with
     # rcx loaded from the stack is not a stack access
@@ -1474,25 +1857,13 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
         if total > 1 << 20:
             return AxisResult('STRIDE_CONTAINED', False,
                               f"scale={scale} * bound={bound} = {total} exceeds 1MB")
-        if alloc_table and dr_registers and access_instruction:
-            base_m = re.search(r'\[([a-z0-9]+)', access_instruction['operands'].lower())
-            if base_m:
-                base_register = base_m.group(1)
-                base_pointer = dr_registers.get(base_register)
-                if base_pointer and base_pointer in alloc_table:
-                    alloc_size = alloc_table[base_pointer]
-                    cmp_registers = re.findall(r'\b(r[a-z0-9]+|e[a-z]+)\b',
-                                          cmp_instruction['operands'].lower())
-                    cmp_values = [dr_registers[checked_register] for checked_register in cmp_registers if checked_register in dr_registers]
-                    if cmp_values:
-                        real_bound = min(cmp_values)
-                        max_reach  = real_bound * scale
-                        passed     = max_reach <= alloc_size
-                        return AxisResult('STRIDE_CONTAINED', passed,
-                            f"min_cmp={real_bound} * scale={scale} = {max_reach} "
-                            f"{'<=' if passed else '>'} alloc_size={alloc_size} @ {hex(access_va)}")
+        runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
+                                  scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
+        if isinstance(runtime, AxisResult):
+            return runtime
         return AxisResult('STRIDE_CONTAINED', True,
-                          f"scale={scale} * bound={bound} = {total} bytes (heap, scale sane)")
+                          f"scale={scale} * bound={bound} = {total} bytes (heap, scale sane)"
+                          + (f"; runtime: {runtime}" if runtime else ''))
 
     if frame_size is None:
         return AxisResult('STRIDE_CONTAINED', None,
@@ -1556,6 +1927,27 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # (a push after the prologue moves rsp down and loosens this slightly.)
     limit = frame_size if base_register == 'rsp' else 0
     limit_description = f"frame_size={frame_size} (rsp-based)" if base_register == 'rsp' else "0 (rbp-based)"
+
+    # rbp arrays `[rbp + index*scale - c]`: the registers the function saved below rbp
+    # are not locals, so the limit is below them; and a compared value that is the
+    # index minus a constant moves the reach by that constant. in all 1,800 such
+    # arrays after real checks of the rust 1.90 ground truth, both hold.
+    rbp_array = re.fullmatch(r'\[rbp \+ ([a-z0-9]+)\*(\d+) - (0x[0-9a-f]+|\d+)\]',
+                             (extract_bracket_operand(access_instruction['operands']) or '').lower()) \
+        if access_instruction and base_register == 'rbp' else None
+    if rbp_array:
+        index_register = next(iter(extract_registers(rbp_array.group(1))), None)
+        shift = _compared_index_shift(cmp_instruction, index_register, instructions_backward)
+        saved = saved_register_bytes() if (shift is not None and callable(saved_register_bytes)) else None
+        if shift is not None and saved is not None:
+            base_offset = -int(rbp_array.group(3), 0)
+            end_offset = base_offset + (bound + shift) * scale
+            total = (bound + shift) * scale
+            if shift:
+                bound = f"({bound}{shift:+d})"
+            limit = -saved
+            limit_description = (f"-{saved} (rbp-based, below {saved // 8} saved registers)"
+                                 + (f", index = compared + {shift}" if shift else ''))
     reach_high = max(base_offset, end_offset)
     passed = reach_high <= limit
     if passed:
@@ -1577,7 +1969,8 @@ def check_address(r2, file_offset: int, segments: list,
                   panic_pattern: str = None,
                   binary_data: bytes = None,
                   got_resolutions: dict = None,
-                  _redirect_depth: int = 0) -> CheckResult:
+                  _redirect_depth: int = 0,
+                  dr_trace: Optional[DrTrace] = None) -> CheckResult:
     # run all axes for a single cmp address (file offset).
     cmp_va = file_to_va(segments, file_offset)
     if cmp_va is None:
@@ -1710,7 +2103,11 @@ def check_address(r2, file_offset: int, segments: list,
                                 frame_size=frame_size,
                                 dr_registers=dr_registers,
                                 jump_mnemonic=jump_mnemonic,
-                                alloc_table=alloc_table)
+                                alloc_table=alloc_table,
+                                dr_trace=dr_trace,
+                                instructions_backward=instructions_backward,
+                                saved_register_bytes=lambda: _saved_register_bytes(r2, cmp_va),
+                                sibling_disagreement=lambda: _sibling_disagreement(r2, cmp_va))
 
     axes = [ax0, ax1, ax2, ax3, ax4, ax5, ax6]
     verdict = compute_verdict(axes)
@@ -1733,7 +2130,8 @@ def check_address(r2, file_offset: int, segments: list,
             result.redirect_followup = check_address(
                 r2, target_file_offset, segments, panic_va, frame_size,
                 dr_registers, alloc_table, panic_file_offset, panic_pattern,
-                binary_data, got_resolutions, _redirect_depth=_redirect_depth + 1)
+                binary_data, got_resolutions, _redirect_depth=_redirect_depth + 1,
+                dr_trace=dr_trace)
 
             # promote only on TARGET_HIJACKED. any other followup verdict leaves
             # the primary verdict alone, and the primary axes stay untouched --
@@ -1766,7 +2164,12 @@ def main():
     parser.add_argument('patterns_json')
     parser.add_argument('load_base', nargs='?', default=None)
     parser.add_argument('--dr-log',         default=None)
-    parser.add_argument('--hit-index',      default=None, type=int)
+    parser.add_argument('--hit-index',      default=None, type=int,
+                        help='use this one firing for every check (old mode); without it '
+                             'each check uses its own last firing in --dr-log')
+    parser.add_argument('--watch-list',     default=None,
+                        help='write the addresses dynamorio should watch (each cmp and its '
+                             'indexed access, static vas) to this file, then stop')
     parser.add_argument('--panic-file-off', default=None, type=lambda text: int(text, 16),
                         help='Override panic_bounds_check file offset (hex)')
     parser.add_argument('--json',           action='store_true')
@@ -1797,6 +2200,24 @@ def main():
             file_offsets.append(address)
 
     print(f"[INFO] Checking {len(file_offsets)} address(es)\n")
+
+    if args.watch_list:
+        r2 = r2pipe.open(binary_path, flags=['-2'])
+        watch = []
+        for file_offset in file_offsets:
+            cmp_va = file_to_va(segments, file_offset)
+            if cmp_va is None:
+                continue
+            instructions = r2_disassemble(r2, cmp_va, 15)
+            watch.append(cmp_va)
+            if instructions and instructions[0]['mnem'] in ('cmp', 'test', 'sub'):
+                _, access_va = _stride_access(instructions[0], instructions)
+                if access_va is not None:
+                    watch.append(access_va)
+        r2.quit()
+        Path(args.watch_list).write_text(''.join(f'{hex(va)}\n' for va in dict.fromkeys(watch)))
+        print(f"[INFO] {len(watch)} watch addresses written to {args.watch_list}")
+        sys.exit(0)
 
     locator = PanicLocator(binary_path, patterns_path)
     chains  = locator.locate()
@@ -1849,6 +2270,12 @@ def main():
     print(f"[INFO] panic_bounds_check @ file={hex(panic_file_offset)} "
           f"va={hex(panic_va) if panic_va else 'None'}")
 
+    dr_trace = None
+    if args.dr_log and not args.hit_index:
+        dr_trace = DrTrace(args.dr_log)
+        print(f"[INFO] DR log: {sum(1 for event in dr_trace.events if event[0] == 'hit')} firings, "
+              f"{sum(1 for event in dr_trace.events if event[0] == 'alloc')} allocations")
+
     dr_registers = {}
     if args.dr_log and args.hit_index:
         dr_registers = parse_dr_registers(args.dr_log, args.hit_index)
@@ -1892,7 +2319,8 @@ def main():
                                panic_file_offset=panic_file_offset,
                                panic_pattern=panic_pattern,
                                binary_data=data,
-                               got_resolutions=got_resolutions)
+                               got_resolutions=got_resolutions,
+                               dr_trace=dr_trace)
         results.append(result)
         if not args.json:
             print(result.summary())
