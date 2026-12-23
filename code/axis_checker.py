@@ -2032,6 +2032,41 @@ def _stride_runtime(cmp_instruction: dict, cmp_va: int, access_instruction: Opti
         + f" @ {hex(access_instruction['va'])}{hits}")
 
 
+def _runtime_with_consistency_access(runtime, consistency, access_instruction, compared, cmp_instruction,
+                                     cmp_va, instructions_forward, jump_mnemonic, dr_trace, dr_registers,
+                                     alloc_table):
+    # runtime only: when the access this axis picked points into no tracked block (it can
+    # be the index update `lea r, [r12 + 1]`, whose "base" is the index), retry the runtime
+    # check on the access Register Consistency found, if that one is a memory access with
+    # the compared register as its index and another register as its pointer.
+    if isinstance(runtime, AxisResult) or not isinstance(runtime, str) or 'not in a tracked heap block' not in runtime:
+        return runtime
+    if dr_trace is None or consistency is None or consistency.access is None:
+        return runtime
+    other = consistency.access
+    if other['mnem'] == 'lea' or (access_instruction is not None and other['va'] == access_instruction['va']):
+        return runtime
+    content = (extract_bracket_operand(other['operands'].lower()) or '').strip('[]')
+    parts = [part.strip() for part in re.split(r'\s*[+-]\s*', content) if part.strip()]
+    registers = [part for part in parts if re.fullmatch(r'[a-z][a-z0-9]*(\s*\*\s*\d+)?', part)]
+    if len(registers) != 2:
+        return runtime
+    scale = None
+    for part in registers[1:] + registers[:1]:
+        name = part.split('*')[0].strip()
+        if extract_registers(name) & compared:
+            scale = int(part.split('*')[1]) if '*' in part else 1
+            index_part = part
+    if scale is None or registers[0] == index_part:
+        return runtime                  # the pointer slot holds the index: no pointer to look up
+    retry = _stride_runtime(cmp_instruction, cmp_va, other, instructions_forward, scale, jump_mnemonic,
+                            dr_trace, dr_registers, alloc_table)
+    if isinstance(retry, AxisResult):
+        retry.detail += f" (access from Register Consistency; this axis's own access: {runtime})"
+        return retry
+    return runtime
+
+
 def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                            instructions_forward: list[dict],
                            frame_size: Optional[int] = None,
@@ -2159,6 +2194,9 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                               f"the array start{followed}")
         runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
                                   scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
+        runtime = _runtime_with_consistency_access(runtime, consistency, access_instruction, compared,
+                                                   cmp_instruction, cmp_va, instructions_forward,
+                                                   jump_mnemonic, dr_trace, dr_registers, alloc_table)
         if isinstance(runtime, AxisResult):
             return runtime
         return AxisResult('STRIDE_CONTAINED', None,
@@ -2207,6 +2245,9 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
         if not (element and element['form'] == 'derived'):
             runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
                                       scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
+            runtime = _runtime_with_consistency_access(runtime, consistency, access_instruction, compared,
+                                                       cmp_instruction, cmp_va, instructions_forward,
+                                                       jump_mnemonic, dr_trace, dr_registers, alloc_table)
         if isinstance(runtime, AxisResult):
             return runtime
         return AxisResult('STRIDE_CONTAINED', True,
