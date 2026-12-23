@@ -2018,11 +2018,16 @@ def _stride_runtime(cmp_instruction: dict, cmp_va: int, access_instruction: Opti
         return f'{base_register} is not in a tracked heap block'
     start, size = block
     room = start + size - pointer
-    reach = displacement + bound * scale
+    # the check lets indices 0 .. bound-1 through; the last one's access ends at
+    # (bound-1)*scale + displacement + the bytes it moves (a field of the element).
+    # with no known width the whole element counts, as before.
+    width_match = re.search(r'\b(byte|word|dword|qword|xmmword|ymmword)\b', access_instruction['operands'].lower())
+    width = _ACCESS_WIDTHS[width_match.group(1)] if width_match and access_instruction['mnem'] != 'lea' else scale
+    reach = displacement + max(bound - 1, 0) * scale + width if bound else displacement
     passed = reach <= room
     hits = f", cmp ran {entry['cmp_hits']}x" if entry['cmp_hits'] is not None else ''
     return AxisResult('STRIDE_CONTAINED', passed,
-        f"runtime: bound={bound} * scale={scale}" + (f" {displacement:+d}" if displacement else '')
+        f"runtime: bound={bound}: (bound-1) * scale={scale}" + (f" {displacement:+d}" if displacement else '') + f" + {width}-byte access"
         + f" = {reach} {'<=' if passed else '>'} {room} bytes left in a {size}-byte block"
         + f" @ {hex(access_instruction['va'])}{hits}")
 
