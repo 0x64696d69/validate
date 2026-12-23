@@ -1724,6 +1724,36 @@ def _saved_register_bytes(r2, va: int) -> Optional[int]:
     return 8 * pushes
 
 
+def _rbp_is_frame_pointer(r2, va: int, window: int = 4096) -> Optional[bool]:
+    # optimized rust code keeps no frame pointer by default: rbp is then an ordinary
+    # register, often holding a heap pointer (`mov rbp, qword [rsp + 0x8]`). rbp is the
+    # frame base only when the function set it from rsp. the last instruction before va
+    # that writes rbp decides: `mov rbp, rsp` -> True, any other write -> False, none
+    # found -> None. `pop rbp` is skipped: early-return epilogues lie before the access
+    # in the code but not on its path.
+    import capstone
+    start = max(va - window, 0)
+    raw = bytes.fromhex(r2.cmd(f'p8 {va - start} @ {start}').strip() or '00')
+    disassembler = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    instructions = None
+    for skip in range(min(64, len(raw))):           # self-alignment: a stream that lands on va
+        candidate = list(disassembler.disasm(raw[skip:], start + skip))
+        if candidate and candidate[-1].address + candidate[-1].size == va:
+            instructions = candidate
+            break
+    if instructions is None:
+        return None
+    for instruction in reversed(instructions):
+        if instruction.mnemonic == 'pop':
+            continue
+        destination = instruction.op_str.split(',', 1)[0].strip()
+        if destination in ('rbp', 'ebp') and ',' in instruction.op_str:
+            return instruction.mnemonic == 'mov' and instruction.op_str.replace(' ', '') == 'rbp,rsp'
+        if instruction.mnemonic == 'xchg' and 'rbp' in instruction.op_str:
+            return False
+    return None
+
+
 def _compared_index_shift(cmp_instruction: dict, index_register: str,
                           instructions_backward: Optional[list[dict]]) -> Optional[int]:
     # the compared value as the access index minus a constant: `lea rdi, [r15 - 0x31];
@@ -2007,7 +2037,8 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                            instructions_backward: Optional[list[dict]] = None,
                            saved_register_bytes=None,
                            sibling_disagreement=None,
-                           consistency: Optional[AxisResult] = None) -> AxisResult:
+                           consistency: Optional[AxisResult] = None,
+                           rbp_is_frame_pointer=None) -> AxisResult:
     # axis 6: scale * bound fits within the allocation or stack frame.
     if cmp_instruction is None:
         return AxisResult('STRIDE_CONTAINED', None,
@@ -2132,9 +2163,11 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # is the base of [...] rsp or rbp? only the base counts - [rax + rcx] with
     # rcx loaded from the stack is not a stack access
     is_stack = False
+    access_for_rbp = None
     if element:
         base_register = element['array_base']
         is_stack = base_register in ('rsp', 'rbp')
+        access_for_rbp = element.get('access_va')
     elif access_instruction:
         operands_lower = access_instruction['operands'].lower()
         # look for [rsp...] or [rbp...] patterns - the base must be rsp or rbp
@@ -2142,6 +2175,7 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
         if base_m:
             base_register = base_m.group(1)
             is_stack = base_register in ('rsp', 'rbp')
+            access_for_rbp = access_instruction['va']
             print(f"[DBG] STRIDE: access_insn @ {hex(access_instruction['va'])}: {access_instruction['operands']}")
             print(f"[DBG] STRIDE: base_reg={base_register}, is_stack={is_stack}")
         else:
@@ -2149,6 +2183,12 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     else:
         print(f"[DBG] STRIDE: no access_insn found at va={hex(access_va) if access_va else 'None'}")
 
+    # rbp is a frame base only if the function set it from rsp; otherwise it holds a
+    # pointer like any other register and the array is not on the stack
+    if is_stack and base_register == 'rbp' and callable(rbp_is_frame_pointer):
+        if rbp_is_frame_pointer(access_for_rbp or cmp_va) is not True:
+            is_stack = False
+            print(f"[DBG] STRIDE: rbp is not set from rsp before the access - not a stack access")
     if not is_stack:
         valid_scales = {1, 2, 4, 8}
         # a followed element is a struct: any size is valid
@@ -2433,7 +2473,8 @@ def check_address(r2, file_offset: int, segments: list,
                                 instructions_backward=instructions_backward,
                                 saved_register_bytes=lambda: _saved_register_bytes(r2, cmp_va),
                                 sibling_disagreement=lambda: _sibling_disagreement(r2, cmp_va),
-                                consistency=ax5)
+                                consistency=ax5,
+                                rbp_is_frame_pointer=lambda va: _rbp_is_frame_pointer(r2, va))
 
     axes = [ax0, ax1, ax2, ax3, ax4, ax5, ax6]
     verdict = compute_verdict(axes)
