@@ -1,0 +1,202 @@
+crate	opt	binary	cmp_va	branch_va	safe_va	form	shape	cmp	repeat	source	array	reached_by_tests
+async_task	o3	async_task-62499587bbcf6b0e	0x7c18f	0x7c192	0x7c198	reg-reg	direct	cmp    rdx,rsi	0	subset	heap_register	yes
+blocking	o0	blocking-5f06024e85795561	0x703ad	0x703b1	0x703b7	reg-imm	direct	cmp    rdi,0x9	0	subset	stack	no
+blocking	o2	blocking-35d67a012ef55cd1	0xc1078	0xc107f	0xc1085	reg-imm	direct	cmp    rdi,0x80	0	subset	stack	no
+blocking	o3	blocking-f7c9dff4d28a543f	0x83211	0x83218	0x8321e	reg-imm	direct	cmp    rdi,0x80	0	subset	stack	no
+futures_timer	o0	futures_timer-7a2f925b6bced6c6	0x46ed4	0x46ed7	0x46ef1	reg-reg	inverted	cmp    rax,rcx	0	subset	heap_register	yes
+futures_timer	o3	futures_timer-0585bbbedc1323e9	0x677a0	0x677a4	0x677aa	reg-imm	direct	cmp    rdi,0x9	0	subset	stack	no
+futures_timer	o3	futures_timer-0585bbbedc1323e9	0x72c0a	0x72c0e	0x72c14	reg-imm	direct	cmp    rdi,0x28	0	subset	stack	no
+headers	o0	headers-fd96f9ca33377fa2	0xc4419	0xc441c	0xc441e	reg-reg	direct	cmp    rax,rcx	0	subset	heap_register	yes
+headers	o1	headers-94f266fd1e3adeab	0xd87e9	0xd87ed	0xd87f3	reg-imm	direct	cmp    rax,0xe	0	subset	stack	no
+headers	o3	headers-9f5ae0f2402abfe4	0x7a4c6	0x7a4ca	0x7a4cc	reg-imm	direct	cmp    rax,0x28	0	subset	stack	no
+hostname	o3	codegen-c576948d9ec65e6b	0x1f58d55	0x1f58d5a	0x1f58d95	mem-reg	inverted	cmp    QWORD PTR [rsp+0x18],rax	0	subset	frame_unknown	no
+lru_slab	o0	lru_slab-89c6f578e30f2875	0x6087a	0x6087e	0x60884	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
+lru_slab	o1	lru_slab-e19ecfb0c51901fb	0xd0202	0xd0206	0xd020c	mem-reg	direct	cmp    rcx,QWORD PTR [rbp-0x38]	1	subset	heap	yes
+lru_slab	o1	lru_slab-e19ecfb0c51901fb	0x3d7ad	0x3d7b0	0x3d7b6	reg-reg	direct	cmp    rsi,r14	0	subset	heap_register	yes
+lru_slab	o1	lru_slab-e19ecfb0c51901fb	0x3d8a3	0x3d8a6	0x3d8ac	reg-reg	direct	cmp    rdx,rdi	0	subset	heap_register	yes
+lru_slab	o2	lru_slab-661503e3ddd9f0f1	0x3caa2	0x3caa7	0x3caad	mem-reg	direct	cmp    QWORD PTR [rsp+0x20],rdi	0	subset	heap	yes
+lru_slab	o2	lru_slab-661503e3ddd9f0f1	0x3d6c2	0x3d6c7	0x3d6cd	mem-reg	direct	cmp    QWORD PTR [rsp+0x20],rdi	0	subset	heap	yes
+lru_slab	o3	lru_slab-a6216e55fdf74191	0x749d3	0x749d8	0x749de	mem-reg	direct	cmp    QWORD PTR [rsp+0x18],rdi	0	subset	heap	yes
+lru_slab	o3	lru_slab-a6216e55fdf74191	0x74722	0x74727	0x7472d	mem-reg	direct	cmp    QWORD PTR [rsp+0x18],rdi	0	subset	heap	yes
+option_ext	o2	option_ext-087b4f25b035da31	0x6becd	0x6bed1	0x6bed7	reg-imm	direct	cmp    rdi,0x9	1	subset	stack	no
+owo_colors	o0	owo_colors-e340f3fdedb3d6bd	0x48a1b	0x48a1e	0x48a39	reg-reg	inverted	cmp    rax,rcx	0	subset	heap_register	yes
+pathdiff	o3	pathdiff-1b108071bc851968	0x7c5fa	0x7c5fe	0x7c604	reg-imm	direct	cmp    r14,0xf	0	subset	frame_unknown	no
+scoped_tls	o3	scoped_tls-7c8ad7db7669e5c3	0x67320	0x67324	0x6732a	reg-imm	direct	cmp    rdi,0x9	1	subset	stack	no
+simdutf8	o0	simdutf8-83a46d19f76c7d3e	0x4d4be	0x4d4c1	0x4d4c7	reg-reg	direct	cmp    rdx,rbx	0	subset	heap_register	yes
+terminal_size	o0	terminal_size-e2a03eb5cc8304db	0x8502b	0x8502e	0x85034	reg-reg	direct	cmp    rdx,rsi	0	subset	heap_register	yes
+terminal_size	o1	terminal_size-8b2a10bdbe0d807b	0x526fa	0x526fe	0x52704	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
+utf16_iter	o0	utf16_iter-f4e9d22bd3b2f772	0x3b685	0x3b688	0x3b68a	reg-reg	direct	cmp    rax,rcx	0	subset	heap_register	yes
+utf16_iter	o2	utf16_iter-fdf1780bb85e9963	0x5086a	0x5086e	0x50874	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
+brotli	o3	brotli-3e288becaef6fc75	0x2b3a25	0x2b3a2b	0x2b3aa1	reg-imm	inverted	cmp    rax,0x81	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x48562f	0x485635	0x485653	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x27040e	0x270414	0x27041a	reg-imm	direct	cmp    edi,0x80	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x39e0bd	0x39e0c1	0x39e0d2	reg-imm	inverted	cmp    rax,0x23	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x31f3c7	0x31f3cb	0x31f3d1	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x337d54	0x337d58	0x337d69	reg-imm	inverted	cmp    rax,0x8	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x2d3f02	0x2d3f06	0x2d3f08	reg-imm	direct	cmp    rax,0x2	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x27bb10	0x27bb16	0x27bb1c	reg-imm	direct	cmp    edi,0x100	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x30fd42	0x30fd46	0x30fd48	reg-imm	direct	cmp    rax,0x4	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x2260e7	0x2260ee	0x2260f4	reg-imm	direct	cmp    rdi,0x2000	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x2d38e9	0x2d38ed	0x2d3908	reg-imm	inverted	cmp    rax,0x2	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x2b7343	0x2b7346	0x2b734c	reg-imm	direct	cmp    ebp,0x3f	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x275e2c	0x275e30	0x275e36	reg-imm	direct	cmp    r10,0x27	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x2bc4bc	0x2bc4c0	0x2bc4c6	reg-imm	direct	cmp    rdi,0x40	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x2cb21c	0x2cb220	0x2cb226	reg-imm	direct	cmp    rax,0x4	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x256c73	0x256c77	0x256c7d	reg-imm	direct	cmp    rcx,0xf	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x310170	0x310174	0x31017a	reg-imm	direct	cmp    r10,0x5	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x2442f3	0x2442f7	0x2442fd	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x2b24db	0x2b24de	0x2b24e4	reg-imm	direct	cmp    ebx,0x3f	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x2d8825	0x2d8829	0x2d882f	reg-imm	direct	cmp    r13,0x40	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x22a7c7	0x22a7ce	0x22a7d4	reg-imm	direct	cmp    rdi,0x2000	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x283cf5	0x283cf9	0x283cff	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x2238de	0x2238e2	0x2238e8	reg-imm	direct	cmp    rcx,0x10	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x24e054	0x24e058	0x24e05e	reg-imm	direct	cmp    rcx,0xf	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0x6e890	0x6e894	0x6e89a	reg-imm	direct	cmp    rax,0x12	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0x859e6	0x859ea	0x85a08	reg-imm	inverted	cmp    rax,0x6	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0xd2044	0xd204b	0xd2051	reg-imm	direct	cmp    rdi,0xff	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0x142f33	0x142f37	0x142f39	reg-imm	direct	cmp    rax,0x21	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0x85964	0x85968	0x85986	reg-imm	inverted	cmp    rax,0x6	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0xc8fcd	0xc8fd4	0xc8fda	reg-imm	direct	cmp    rcx,0x100	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0xd2592	0xd2599	0xd259f	reg-imm	direct	cmp    rdi,0x100	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0x128638	0x12863c	0x128655	reg-imm	inverted	cmp    rax,0x19	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0xe5ed9	0xe5edf	0xe5efa	reg-imm	inverted	cmp    rax,0x104	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0x6e79f	0x6e7a3	0x6e7a9	reg-imm	direct	cmp    rax,0x11	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0x6c6a9	0x6c6ad	0x6c6b3	reg-imm	direct	cmp    rax,0x11	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0x6cb1f	0x6cb23	0x6cb29	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0xdeca9	0xdecaf	0xdecca	reg-imm	inverted	cmp    rax,0x148	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0xc78d6	0xc78dd	0xc78e3	reg-imm	direct	cmp    rdi,0x100	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0x6e718	0x6e71c	0x6e722	reg-imm	direct	cmp    rax,0x12	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0x6cb4d	0x6cb51	0x6cb57	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0x6e745	0x6e749	0x6e74f	reg-imm	direct	cmp    rax,0x11	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0xd86f0	0xd86f7	0xd86fd	reg-imm	direct	cmp    rdi,0xff	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0x6ca39	0x6ca3d	0x6ca43	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0xcbc50	0xcbc54	0xcbc5a	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0x6c5b3	0x6c5b7	0x6c5bd	reg-imm	direct	cmp    r10,0x6	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0xd4089	0xd408c	0xd4092	reg-imm	direct	cmp    edi,0x3	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0x6c67c	0x6c680	0x6c686	reg-imm	direct	cmp    rax,0x11	0	corpus	stack	
+brotli_decompressor	o2	brotli_decompressor-23476f6aa703176a	0xcaa07	0xcaa0e	0xcaa14	reg-imm	direct	cmp    rdi,0xff	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x45e9f	0x45ea3	0x45eb4	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x443d4	0x443d8	0x443e9	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x4405e	0x44062	0x44073	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x441a3	0x441a7	0x441c5	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x46302	0x46306	0x46324	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x462cd	0x462d1	0x462e2	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x170512	0x170516	0x170527	reg-imm	inverted	cmp    rax,0x68	0	corpus	stack	
+android_tzdata	o3	android_tzdata-cb39c540cbc32f08	0x65515	0x65519	0x6551f	reg-imm	direct	cmp    rdi,0x11	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x139927	0x13992b	0x13994e	reg-imm	inverted	cmp    rax,0x1e	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x1704a2	0x1704a6	0x1704b7	reg-imm	inverted	cmp    rax,0x68	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x13bfde	0x13bfe2	0x13bff3	reg-imm	inverted	cmp    rax,0x20	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x16f948	0x16f94c	0x16f95d	reg-imm	inverted	cmp    rax,0x68	0	corpus	stack	
+android_tzdata	o2	android_tzdata-7d8bc6fb176effd7	0x649c8	0x649cf	0x649d5	reg-imm	direct	cmp    rdi,0x11f	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x13d2f6	0x13d2fa	0x13d30a	reg-imm	inverted	cmp    rax,0x1e	0	corpus	stack	
+android_tzdata	o1	android_tzdata-bf2ddde015228d21	0x6bdce	0x6bdd5	0x6bddb	reg-imm	direct	cmp    rdi,0x120	0	corpus	stack	
+android_tzdata	o1	android_tzdata-bf2ddde015228d21	0x6bef5	0x6befc	0x6bf02	reg-imm	direct	cmp    rdi,0x11f	0	corpus	stack	
+android_tzdata	o1	android_tzdata-bf2ddde015228d21	0x6bca5	0x6bca9	0x6bcaf	reg-imm	direct	cmp    rdi,0x11	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x397f54	0x397f58	0x397f9f	reg-imm	inverted	cmp    rax,0xa	0	corpus	stack	
+console	o1	console-65909d1b30325190	0x24fca1	0x24fca5	0x24fcab	reg-imm	direct	cmp    rdi,0x3	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x301663	0x301669	0x301683	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+console	o2	console-be1d17a83027e30a	0x22049d	0x2204a1	0x2204a7	reg-imm	direct	cmp    rdi,0x10	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x3021cc	0x3021d2	0x3021d4	reg-imm	direct	cmp    rax,0x100	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x20665d	0x206661	0x206663	reg-imm	direct	cmp    rax,0x9	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x3b0aa7	0x3b0aad	0x3b0aaf	reg-imm	direct	cmp    rax,0x100	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x3020dd	0x3020e3	0x30229f	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+console	o1	console-65909d1b30325190	0x25ab17	0x25ab1b	0x25ab21	reg-imm	direct	cmp    rdi,0x10	0	corpus	stack	
+console	o2	console-be1d17a83027e30a	0x23b650	0x23b654	0x23b65a	reg-imm	direct	cmp    rdi,0x3	0	corpus	stack	
+console	o1	console-65909d1b30325190	0x2310b7	0x2310bb	0x2310c1	reg-imm	direct	cmp    rdi,0x4	0	corpus	stack	
+console	o3	console-277f01050be5949c	0x21eadd	0x21eae1	0x21eae7	reg-imm	direct	cmp    rdi,0x10	0	corpus	stack	
+console	o3	console-277f01050be5949c	0x21e3cd	0x21e3d1	0x21e3d7	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+console	o2	console-be1d17a83027e30a	0x21fdbd	0x21fdc1	0x21fdc7	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+console	o1	console-65909d1b30325190	0x25a437	0x25a43b	0x25a441	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x184dca	0x184dd0	0x184dd2	reg-imm	direct	cmp    rax,0x100	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0x6c5d1	0x6c5d5	0x6c5db	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x8f2aa	0x8f2ae	0x8f2b4	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x18b6d0	0x18b6d6	0x18b6d8	reg-imm	direct	cmp    rax,0x100	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x8cc14	0x8cc18	0x8cc1e	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o2	csv-24362171d49e6739	0x931f9	0x931fd	0x931ff	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o2	csv-24362171d49e6739	0x8a176	0x8a17a	0x8a180	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o2	csv-24362171d49e6739	0x88460	0x88464	0x8846a	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x184edc	0x184ee2	0x184f00	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0x6c2be	0x6c2c2	0x6c2c8	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0xee6e9	0xee6ed	0xee6f3	reg-imm	direct	cmp    r8,0x46	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x6f743	0x6f747	0x6f74d	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o2	csv-24362171d49e6739	0x89dcb	0x89dcf	0x89dd5	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x184ded	0x184df3	0x184e0e	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x908a0	0x908a4	0x908aa	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x1943e4	0x1943e8	0x194405	reg-imm	inverted	cmp    rax,0x4	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x9754d	0x97551	0x97553	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0xfbed2	0xfbed6	0xfbedc	reg-imm	direct	cmp    r8,0x46	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0x8ad0c	0x8ad10	0x8ad16	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0xee9cd	0xee9d1	0xee9d7	reg-imm	direct	cmp    r8,0x45	0	corpus	stack	
+aho_corasick	o0	aho_corasick-7a5661866b4a9e1d	0xfd54c	0xfd550	0xfd56e	reg-imm	inverted	cmp    rax,0x4	0	corpus	stack	
+aho_corasick	o0	aho_corasick-7a5661866b4a9e1d	0x2086c9	0x2086cd	0x2088b2	reg-imm	inverted	cmp    rax,0x4	0	corpus	stack	
+aho_corasick	o1	aho_corasick-3d9bdfe0a74a6bf2	0xbc847	0xbc84b	0xbc851	reg-imm	direct	cmp    rdi,0x10	0	corpus	stack	
+aho_corasick	o1	aho_corasick-3d9bdfe0a74a6bf2	0xbce47	0xbce4b	0xbce51	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+aho_corasick	o1	aho_corasick-3d9bdfe0a74a6bf2	0xce736	0xce73a	0xce740	reg-imm	direct	cmp    rdi,0x4	0	corpus	stack	
+aho_corasick	o1	aho_corasick-3d9bdfe0a74a6bf2	0x8b061	0x8b065	0x8b06b	reg-imm	direct	cmp    rdi,0x3	0	corpus	stack	
+aho_corasick	o2	aho_corasick-5a8b65baaef6453f	0xa6e3d	0xa6e41	0xa6e47	reg-imm	direct	cmp    rdi,0x7	0	corpus	stack	
+aho_corasick	o2	aho_corasick-5a8b65baaef6453f	0xa675d	0xa6761	0xa6767	reg-imm	direct	cmp    rdi,0xf	0	corpus	stack	
+aho_corasick	o2	aho_corasick-5a8b65baaef6453f	0x7a3f0	0x7a3f4	0x7a3fa	reg-imm	direct	cmp    rdi,0x3	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x13cd58	0x13cd5c	0x13cd5e	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0xdd830	0xdd834	0xdd845	reg-imm	inverted	cmp    rax,0x11	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0xdd53e	0xdd542	0xdd8d2	reg-imm	inverted	cmp    rax,0x11	0	corpus	stack	
+android_tzdata	o0	android_tzdata-3a26305e5e51effa	0x13959b	0x13959f	0x1395b3	reg-imm	inverted	cmp    rax,0x20	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x44a889	0x44a88d	0x44a88f	reg-imm	direct	cmp    rax,0x40	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x39cb99	0x39cb9d	0x39cbae	reg-imm	inverted	cmp    rax,0x23	0	corpus	stack	
+brotli	o0	brotli-890020f4b982c1c5	0x2d440f	0x2d4413	0x2d442e	reg-imm	inverted	cmp    rax,0x2	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x22ad87	0x22ad8b	0x22ad91	reg-imm	direct	cmp    rdi,0x8	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x236ce9	0x236ced	0x236cf3	reg-imm	direct	cmp    r13d,0x1a	0	corpus	stack	
+brotli	o1	brotli-ad50d86a9ec2fa15	0x235cf0	0x235cf7	0x235cfd	reg-imm	direct	cmp    rdx,0x2c0	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x2ac11a	0x2ac121	0x2ac127	reg-imm	direct	cmp    rdi,0x21f	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x30f887	0x30f88a	0x30f88c	reg-imm	direct	cmp    esi,0x3	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x24956c	0x249570	0x249576	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x2bc517	0x2bc51b	0x2bc521	reg-imm	direct	cmp    rdi,0x3f	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x2b4cc4	0x2b4cc8	0x2b4cce	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+brotli	o3	brotli-3e288becaef6fc75	0x22e187	0x22e18b	0x22e191	reg-imm	direct	cmp    rdi,0x11	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0x1402b4	0x1402ba	0x140380	reg-imm	inverted	cmp    rax,0x800	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0xdac6b	0xdac6f	0xdac8a	reg-imm	inverted	cmp    rax,0x20	0	corpus	stack	
+brotli_decompressor	o0	brotli_decompressor-168ccd4cc8ae19ed	0xe8cef	0xe8cf5	0xe8d10	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0xd0da6	0xd0dad	0xd0db3	reg-imm	direct	cmp    rcx,0x100	0	corpus	stack	
+brotli_decompressor	o1	brotli_decompressor-be9ecb3ca38876ce	0xd7a32	0xd7a36	0xd7a3c	reg-imm	direct	cmp    rax,0x8	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0x6c875	0x6c879	0x6c87f	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	
+brotli_decompressor	o3	brotli_decompressor-a4d5ba9e5d6ff8de	0x6c9dd	0x6c9e1	0x6c9e7	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x302165	0x30216b	0x3021f7	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x302118	0x30211e	0x30224b	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x4e266e	0x4e2674	0x4e2676	reg-imm	direct	cmp    rax,0x100	0	corpus	stack	
+console	o0	console-bd45bb3813c4fb55	0x3af892	0x3af896	0x3af898	reg-imm	direct	cmp    rax,0x3	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x184e50	0x184e56	0x184e74	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+csv	o0	csv-c76050603feabe02	0x184f3c	0x184f42	0x184f67	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
+csv	o1	csv-02742860ee51d272	0x6fa86	0x6fa8a	0x6fa90	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+csv	o2	csv-24362171d49e6739	0xee855	0xee859	0xee85f	reg-imm	direct	cmp    r8,0x46	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0xee70d	0xee711	0xee717	reg-imm	direct	cmp    r8,0x45	0	corpus	stack	
+csv	o3	csv-c3a38bd27dc90c8e	0x8c1e6	0x8c1ea	0x8c1f0	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+erased_serde	o1	erased_serde-92ac20f2eb70f826	0x85336	0x8533a	0x8533c	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x6884b	0x6884f	0x68855	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x68575	0x68579	0x6857f	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x57f28	0x57f2c	0x57f32	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x57830	0x57834	0x5783a	reg-imm	direct	cmp    rax,0x3	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x5846e	0x58472	0x58478	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+erased_serde	o2	erased_serde-671375629bcd725f	0x7f226	0x7f22a	0x7f22c	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+erased_serde	o3	erased_serde-f4c0765597317577	0x67c4b	0x67c4f	0x67c55	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	
+erased_serde	o3	erased_serde-f4c0765597317577	0x68118	0x6811c	0x68122	reg-imm	direct	cmp    rax,0x13	0	corpus	stack	
+erased_serde	o3	erased_serde-f4c0765597317577	0x67b10	0x67b14	0x67b1a	reg-imm	direct	cmp    rax,0x3	0	corpus	stack	
+erased_serde	o3	erased_serde-f4c0765597317577	0x578f8	0x578fc	0x57902	reg-imm	direct	cmp    rax,0xa	0	corpus	stack	
+erased_serde	o3	erased_serde-f4c0765597317577	0x683ee	0x683f2	0x683f8	reg-imm	direct	cmp    rax,0x27	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x45388	0x4538c	0x453a0	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x46d04	0x46d08	0x46d19	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x44ba5	0x44ba9	0x44bba	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+termcolor	o0	termcolor-ca27164fc6694982	0x4669a	0x4669e	0x466af	reg-imm	inverted	cmp    rax,0x13	0	corpus	stack	
+tokio_io_timeout	o1	tokio_io_timeout-f1bf14a7737e50c5	0xb1b07	0xb1b0b	0xb1b11	reg-imm	direct	cmp    rdi,0x1f	0	corpus	stack	
+tokio_io_timeout	o1	tokio_io_timeout-f1bf14a7737e50c5	0xb1c43	0xb1c47	0xb1c4d	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o1	tokio_io_timeout-f1bf14a7737e50c5	0xb1b4a	0xb1b4e	0xb1b54	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o2	tokio_io_timeout-c14c1877bef39158	0xa110f	0xa1113	0xa1119	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o2	tokio_io_timeout-c14c1877bef39158	0xb7097	0xb709b	0xb70a1	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o2	tokio_io_timeout-c14c1877bef39158	0xa0ffc	0xa1000	0xa1006	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o3	tokio_io_timeout-768137734a973314	0xa1a55	0xa1a59	0xa1a5f	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+tokio_io_timeout	o3	tokio_io_timeout-768137734a973314	0xa1a18	0xa1a1c	0xa1a22	reg-imm	direct	cmp    rdi,0x1f	0	corpus	stack	
+tokio_io_timeout	o3	tokio_io_timeout-768137734a973314	0xa1b6d	0xa1b71	0xa1b77	reg-imm	direct	cmp    rdi,0x20	0	corpus	stack	
+brotli	o2	brotli-93b5821dcf893c50	0x26eccf	0x26ecd5	0x26ecdb	reg-imm	direct	cmp    edi,0x220	0	corpus	stack	yes
+brotli	o3	brotli-3e288becaef6fc75	0x270aa4	0x270aab	0x270ab1	reg-imm	direct	cmp    r12d,0x80	0	corpus	stack	yes
+brotli	o3	brotli-3e288becaef6fc75	0x275128	0x27512f	0x275135	reg-imm	direct	cmp    rdi,0x220	0	corpus	stack	yes
+brotli	o3	brotli-3e288becaef6fc75	0x31f43b	0x31f43f	0x31f445	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	yes
+brotli	o3	brotli-3e288becaef6fc75	0x31f450	0x31f454	0x31f45a	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	yes
+brotli	o3	brotli-3e288becaef6fc75	0x31f7f4	0x31f7f7	0x31f7fd	reg-reg	direct	cmp    r8,rsi	0	corpus	stack	yes
