@@ -1912,9 +1912,30 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # reaches it. a register derived from it (`mov rax, rdi; shl rax, 4`) may already
     # carry the element size, so its scale here would be wrong.
     shared_access = None
-    if scale is None and consistency is not None and consistency.access is not None \
+    # compared registers: outside any memory operand (`cmp rbp, [rsp + 0x120]` compares rbp)
+    compared = set().union(*(extract_registers(part) for part in cmp_instruction['operands'].split(',')
+                             if '[' not in part)) if cmp_instruction['operands'] else set()
+    # the access must be on the straight-line path, with nothing writing the register in
+    # between: `cmp rbp, ...; shl rbp, 4; add rbp, r13; mov rax, [rbp]` reuses the name
+    # for the element address, not the index
+    on_path = None
+    if consistency is not None and consistency.access is not None:
+        between = []
+        for instruction in instructions_forward[1:]:
+            if instruction['va'] == consistency.access['va']:
+                on_path = between
+                break
+            between.append(instruction)
+    if scale is None and on_path is not None \
             and consistency.access['mnem'] != 'lea' and consistency.access_registers \
-            and consistency.access_registers <= extract_registers(cmp_instruction['operands']):
+            and consistency.access_registers <= compared \
+            and not any(consistency.access_registers & _sibling_destinations(instruction)
+                        or instruction['mnem'] in ('call', 'xchg', 'cmpxchg', 'syscall')
+                        or (instruction['mnem'] in ('mul', 'div', 'idiv', 'cqo', 'cdq', 'cdqe', 'cwd')
+                            and consistency.access_registers & {'rax', 'rdx'})
+                        or (instruction['mnem'] == 'imul' and ',' not in instruction['operands']
+                            and consistency.access_registers & {'rax', 'rdx'})
+                        for instruction in on_path):
         content = (extract_bracket_operand(consistency.access['operands'].lower()) or '').strip('[]')
         for register in consistency.access_registers:
             for alias in sorted((a for a, c in _REG_ALIASES.items() if c == register), key=len, reverse=True):
