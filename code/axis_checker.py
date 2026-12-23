@@ -1551,17 +1551,50 @@ def find_frame_setup_backward(data: bytes, file_offset: int, segment_offset: int
     chosen = min(boundary_candidates or aligned_candidates, key=lambda candidate: candidate[0])
     _, trimmed_instructions = chosen
 
-    last_sub_rsp = None
-    last_sub_rsp_va = None
-    for instruction in trimmed_instructions:
-        if instruction.mnemonic == 'sub' and instruction.op_str.startswith('rsp,'):
-            last_sub_rsp = instruction.op_str
-            last_sub_rsp_va = instruction.address
-        if instruction.mnemonic == 'lea' and instruction.op_str.startswith('rsp,') and '-' in instruction.op_str:
-            last_sub_rsp = instruction.op_str
-            last_sub_rsp_va = instruction.address
-
-    return last_sub_rsp, last_sub_rsp_va
+    # each candidate: [op_str, address, pushes since, bytes probed just before it].
+    # two things look like the frame's `sub rsp, N` but are not all of it:
+    #   - a large frame is allocated in 4 KiB steps, each probed (`sub rsp, 0x1000;
+    #     mov qword ptr [rsp], 0`), then the rest; the frame is all of them together.
+    #   - a call's stack arguments: `sub rsp, N; push ...; call; add rsp, N + 8*pushes`.
+    #     once undone it is dropped, and the frame before it applies again (or none).
+    candidates = []
+    probed = 0
+    for position, instruction in enumerate(trimmed_instructions):
+        mnemonic, operands = instruction.mnemonic, instruction.op_str
+        if mnemonic == 'sub' and operands == 'rsp, 0x1000' and position + 1 < len(trimmed_instructions) \
+                and trimmed_instructions[position + 1].mnemonic in ('mov', 'or') \
+                and trimmed_instructions[position + 1].op_str.startswith('qword ptr [rsp], 0'):
+            probed += 0x1000
+            continue
+        if mnemonic == 'mov' and operands.startswith('qword ptr [rsp], 0') and probed:
+            continue
+        if (mnemonic == 'sub' and operands.startswith('rsp,')) or \
+                (mnemonic == 'lea' and operands.startswith('rsp,') and '-' in operands):
+            candidates.append([operands, instruction.address, 0, probed])
+        elif mnemonic == 'push' and candidates:
+            candidates[-1][2] += 1
+        elif mnemonic == 'add' and operands.startswith('rsp,') and candidates and candidates[-1][2]:
+            try:
+                amount = int(operands.split(',', 1)[1].strip(), 0)
+            except ValueError:
+                amount = None
+            top = candidates[-1]
+            try:
+                allocated = int(top[0].split(',', 1)[1].strip(), 0)
+            except ValueError:
+                allocated = None
+            if amount is not None and allocated is not None and amount == allocated + 8 * top[2]:
+                candidates.pop()
+        probed = 0
+    if not candidates:
+        return None, None
+    operands, address, _, probed = candidates[-1]
+    if probed:
+        try:
+            operands = f"rsp, {hex(int(operands.split(',', 1)[1].strip(), 0) + probed)}"
+        except ValueError:
+            pass
+    return operands, address
 
 
 def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
@@ -1637,7 +1670,21 @@ def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
 _ACCESS_WIDTHS = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32}
 
 
-def _element_size_mismatch(access_instruction: Optional[dict], scale: Optional[int]) -> Optional[str]:
+def _sibling_field_access(nearby: list[dict], scale: int, displacement: int) -> bool:
+    # another access of the same element size at a field inside the element the
+    # narrow load reads (displacement+1 .. displacement+scale-1): the element is a
+    # struct and the load reads its first field, e.g. brotli's 4-byte huffman entry
+    # {bits: u8, value: u16}, read as word [rsp + i*4 + 0x614] and byte [... + 0x616].
+    for instruction in nearby or []:
+        content = (extract_bracket_operand(instruction['operands'].lower()) or '').strip('[]')
+        match = re.search(r'\*\s*' + str(scale) + r'\s*\+\s*(0x[0-9a-f]+|\d+)\s*$', content)
+        if match and 0 < int(match.group(1), 0) - displacement < scale:
+            return True
+    return False
+
+
+def _element_size_mismatch(access_instruction: Optional[dict], scale: Optional[int],
+                           nearby: Optional[list[dict]] = None) -> Optional[str]:
     # see axis_stride_contained: a reason when the access does not move one element
     if access_instruction is None or not scale or scale < 2 or access_instruction['mnem'] == 'lea':
         return None
@@ -1655,7 +1702,8 @@ def _element_size_mismatch(access_instruction: Optional[dict], scale: Optional[i
     displacement_match = re.search(r'\*\s*\d+\s*([+-])\s*(0x[0-9a-f]+|\d+)\s*$', content)
     displacement = int(displacement_match.group(2), 0) if displacement_match else 0
     is_store = '[' in operands.split(',', 1)[0] and access_instruction['mnem'] not in ('cmp', 'test', 'bt')
-    if width < scale and displacement % scale == 0 and not is_store:
+    if width < scale and displacement % scale == 0 and not is_store \
+            and not _sibling_field_access(nearby, scale, displacement):
         return (f"load of {width} bytes per {scale}-byte element, not at a field offset: "
                 f"{access_instruction['mnem']} {access_instruction['operands']} @ {hex(access_instruction['va'])}")
     return None
@@ -2059,7 +2107,8 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # load of less than one element at an offset that is a whole number of elements
     # reads part of an element that is not a struct field, which no real check does
     # (the 6 such accesses there are all stores of a pair's first half).
-    size_mismatch = None if element else _element_size_mismatch(access_instruction, scale)
+    size_mismatch = None if element else _element_size_mismatch(
+        access_instruction, scale, (instructions_backward or [])[-48:] + instructions_forward[:48])
     if size_mismatch:
         return AxisResult('STRIDE_CONTAINED', False, size_mismatch)
 
