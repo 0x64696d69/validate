@@ -225,6 +225,10 @@ class AxisResult:
     axis: str
     passed: Optional[bool]   # none = skipped
     detail: str = ''
+    # Register Consistency only: the access it found and the registers that reached it,
+    # so Stride Containment can use the same guarded access (not serialized)
+    access: Optional[dict] = field(default=None, repr=False, compare=False)
+    access_registers: frozenset = field(default=frozenset(), repr=False, compare=False)
 
     def status_str(self) -> str:
         if self.passed is True:
@@ -1421,7 +1425,8 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
     if instruction is not None:
         return AxisResult('REGISTER_CONSISTENCY', True,
             f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_registers))}) "
-            f"used in '{instruction['mnem']} {instruction['operands']}' @ {hex(instruction['va'])}")
+            f"used in '{instruction['mnem']} {instruction['operands']}' @ {hex(instruction['va'])}",
+            access=instruction, access_registers=frozenset(hit))
 
     checked_str = '/'.join(sorted(checked_registers))
     return AxisResult('REGISTER_CONSISTENCY', False,
@@ -1872,7 +1877,8 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                            dr_trace: Optional['DrTrace'] = None,
                            instructions_backward: Optional[list[dict]] = None,
                            saved_register_bytes=None,
-                           sibling_disagreement=None) -> AxisResult:
+                           sibling_disagreement=None,
+                           consistency: Optional[AxisResult] = None) -> AxisResult:
     # axis 6: scale * bound fits within the allocation or stack frame.
     if cmp_instruction is None:
         return AxisResult('STRIDE_CONTAINED', None,
@@ -1900,11 +1906,36 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     scale, access_va = _stride_access(cmp_instruction, instructions_forward)
     operands_lower = ''
 
+    # the guarded access is one thing: when this axis's own search finds none, use the
+    # access Register Consistency found (it follows width aliases, the safe path after
+    # `jb .safe; jmp .panic`, loops and stack slots), if the compared register itself
+    # reaches it. a register derived from it (`mov rax, rdi; shl rax, 4`) may already
+    # carry the element size, so its scale here would be wrong.
+    shared_access = None
+    if scale is None and consistency is not None and consistency.access is not None \
+            and consistency.access['mnem'] != 'lea' and consistency.access_registers \
+            and consistency.access_registers <= extract_registers(cmp_instruction['operands']):
+        content = (extract_bracket_operand(consistency.access['operands'].lower()) or '').strip('[]')
+        for register in consistency.access_registers:
+            for alias in sorted((a for a, c in _REG_ALIASES.items() if c == register), key=len, reverse=True):
+                scaled = re.search(rf'\b{alias}\s*\*\s*(0x[0-9a-f]+|\d+)', content)
+                if scaled:
+                    scale = int(scaled.group(1), 0)
+                    break
+                if re.search(rf'\b{alias}\b', content):
+                    scale = 1
+                    break
+            if scale is not None:
+                break
+        if scale is not None:
+            shared_access = consistency.access
+            access_va = shared_access['va']
+
     if scale is None:
         return AxisResult('STRIDE_CONTAINED', None,
                           'skipped - no indexed access found after cmp')
 
-    access_instruction = next((i for i in instructions_forward[1:] if i['va'] == access_va), None)
+    access_instruction = shared_access or next((i for i in instructions_forward[1:] if i['va'] == access_va), None)
 
     # a lea only computes an address: `lea rcx, [r15 + r15*2]; shl rcx, 4; cmp byte [rax + rcx], 0x1d`
     # moves 48-byte elements, not 2-byte ones. follow the index from the check through that
@@ -2242,7 +2273,8 @@ def check_address(r2, file_offset: int, segments: list,
                                 dr_trace=dr_trace,
                                 instructions_backward=instructions_backward,
                                 saved_register_bytes=lambda: _saved_register_bytes(r2, cmp_va),
-                                sibling_disagreement=lambda: _sibling_disagreement(r2, cmp_va))
+                                sibling_disagreement=lambda: _sibling_disagreement(r2, cmp_va),
+                                consistency=ax5)
 
     axes = [ax0, ax1, ax2, ax3, ax4, ax5, ax6]
     verdict = compute_verdict(axes)
