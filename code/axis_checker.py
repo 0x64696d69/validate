@@ -581,7 +581,7 @@ def _loop_path(r2, cmp_va: int, instructions_safe_path: Optional[list[dict]],
                panic_va: int, got_resolutions: Optional[dict],
                max_instructions: int = 40, loop_reach: int = 0x400,
                top_instructions: int = 25, max_body: int = 400
-               ) -> Optional[tuple[list[dict], set[str], set[str]]]:
+               ) -> Optional[tuple[list[dict], set[str], set[str], list[dict]]]:
     # the code from the cmp along the safe path to the first jump back to the cmp or
     # up to loop_reach bytes before it, followed by top_instructions at the jump
     # target. None if there is no such jump before a ret, or the jump back leads to
@@ -631,7 +631,78 @@ def _loop_path(r2, cmp_va: int, instructions_safe_path: Optional[list[dict]],
                 one_less[next(iter(written))] = next(iter(extract_registers(lowered.group(1))), '')
             if not decreasing:
                 rising |= written
-        return path[:position + 1] + r2_disassemble(r2, target, top_instructions), varying, rising
+        return path[:position + 1] + r2_disassemble(r2, target, top_instructions), varying, rising, body
+    return None
+
+
+_ACCESS_SIZES = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16}
+
+
+def _paired_counter_access(body: list[dict], cmp_va: int, jump_va: int,
+                           index_registers: set[str]) -> Optional[tuple[dict, set[str], str]]:
+    """A loop that keeps the index and the byte offset of its element in two registers,
+    each stepped once per round: `top: cmp rax, 0x28; jae panic; mov r13d, dword [rbx + r9];
+    ...; add r9, 4; inc rax; cmp r10, r9; jne top`. The access through r9 is the access at
+    index rax. Strict: a straight loop body (no other jump, no call), the index written once
+    as +1, the offset written once as +k with k the size of the access, and the access after
+    the check and before either step. Returns (access, {index}, offset register) or None."""
+    if len(index_registers) != 1:
+        return None
+    index = next(iter(index_registers))
+    back = body[-1] if body else None
+    if back is None or back.get('jump') is None or not (back['jump'] <= cmp_va <= back['va']):
+        return None
+    for instruction in body[:-1]:
+        mnemonic = instruction['mnem']
+        if (mnemonic.startswith('j') and instruction['va'] != jump_va) or mnemonic in ('call', 'ret', 'retn'):
+            return None
+    writes: dict[str, list[tuple[dict, Optional[int]]]] = {}
+    for instruction in body:
+        mnemonic = instruction['mnem']
+        parts = [part.strip() for part in instruction['operands'].split(',', 1)]
+        if mnemonic in _NON_WRITING or mnemonic.startswith('j') or '[' in parts[0]:
+            continue
+        written = extract_registers(parts[0])
+        # one-operand mul/imul/div and the sign extensions write rax/rdx; `imul r13, r8` only r13
+        if mnemonic in _IMPLICIT_CLOBBERS and not (mnemonic == 'imul' and ',' in instruction['operands']):
+            written |= {'rax', 'rdx'}
+        step = None
+        source = parts[1] if len(parts) == 2 else ''
+        if mnemonic == 'inc':
+            step = 1
+        elif mnemonic == 'add' and re.fullmatch(r'(0x[0-9a-f]+|\d+)', source):
+            step = int(source, 0)
+        elif mnemonic == 'lea':
+            m = re.fullmatch(r'\[\s*(\w+)\s*\+\s*(0x[0-9a-f]+|\d+)\s*\]', source)
+            if m and extract_registers(m.group(1)) == written:
+                step = int(m.group(2), 0)
+        for register in written:
+            writes.setdefault(register, []).append((instruction, step))
+    index_writes = writes.get(index, [])
+    if len(index_writes) != 1 or index_writes[0][1] != 1:
+        return None
+    index_step_va = index_writes[0][0]['va']
+    after_jump = [i for i in body if i['va'] > jump_va]
+    for instruction in after_jump:
+        if instruction['va'] >= index_step_va:
+            break
+        operand = extract_bracket_operand(instruction['operands'])
+        size = re.search(r'\b(byte|word|dword|qword|xmmword)\b', instruction['operands'])
+        if not operand or not size or '*' in operand or 'rip' in operand:
+            continue
+        registers = extract_registers(operand)
+        if len(registers) != 2 or index in registers:
+            continue
+        for offset in registers:
+            offset_writes = writes.get(offset, [])
+            if len(offset_writes) != 1 or offset_writes[0][1] != _ACCESS_SIZES[size.group(1)]:
+                continue
+            if offset_writes[0][0]['va'] < instruction['va']:
+                continue
+            base = next(iter(registers - {offset}))
+            if base in writes:              # the base must stay put in the loop
+                continue
+            return instruction, {index}, offset
     return None
 
 
@@ -1352,7 +1423,8 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
                                loop_rising: Optional[set[str]] = None,
                                instructions_chained_path: Optional[list[dict]] = None,
                                chained_check_registers: Optional[set[str]] = None,
-                               index_registers: Optional[set[str]] = None) -> AxisResult:
+                               index_registers: Optional[set[str]] = None,
+                               paired_access: Optional[tuple] = None) -> AxisResult:
     # axis 5: the register used in the cmp, or a value derived from it, indexes a
     # memory access after the cmp. see trace_index_access for what "derived"
     # covers.
@@ -1422,6 +1494,15 @@ def axis_register_consistency(cmp_instruction: Optional[dict],
                                                   cmp_operands=operand_parts, count_element_address=True)
             if instruction is not None:
                 break
+    # the index and the element's byte offset kept in two registers that step together
+    # (see _paired_counter_access). the access does not use the index register itself,
+    # so it is not handed on to Stride Containment (access_registers stays empty).
+    if instruction is None and paired_access is not None:
+        access, counter, offset = paired_access
+        return AxisResult('REGISTER_CONSISTENCY', True,
+            f"{'/'.join(sorted(counter))} counts the loop with {offset}, which steps by the element "
+            f"size; {offset} used in '{access['mnem']} {access['operands']}' @ {hex(access['va'])}",
+            access=access)
     if instruction is not None:
         return AxisResult('REGISTER_CONSISTENCY', True,
             f"{'/'.join(sorted(hit))} (checked: {'/'.join(sorted(checked_registers))}) "
@@ -2262,11 +2343,11 @@ def check_address(r2, file_offset: int, segments: list,
 
     # the loop the check sits in, if the safe path jumps back to the cmp or a bit
     # before it: the use of the index can be at the top of the loop
-    instructions_loop_path, loop_varying, loop_rising = None, None, None
+    instructions_loop_path, loop_varying, loop_rising, loop_body = None, None, None, None
     if cmp_instruction is not None and panic_va is not None:
         loop = _loop_path(r2, cmp_instruction['va'], instructions_safe_path, panic_va, got_resolutions)
         if loop is not None:
-            instructions_loop_path, loop_varying, loop_rising = loop
+            instructions_loop_path, loop_varying, loop_rising, loop_body = loop
 
     # the index side is certain for `cmp index, length` with jae/jb (and aliases): the
     # first operand, when it is a plain register
@@ -2278,11 +2359,19 @@ def check_address(r2, file_offset: int, segments: list,
         if first_jump is not None and first_jump['mnem'] in ('jae', 'jnb', 'jnc', 'jb', 'jnae', 'jc') \
                 and '[' not in first_operand and extract_registers(first_operand):
             index_registers = extract_registers(first_operand)
+    paired_access = None
+    if index_registers and loop_body:
+        check_jump = next((instruction for instruction in instructions_linear[1:6]
+                           if instruction['mnem'] in COND_JUMPS), None)
+        if check_jump is not None:
+            paired_access = _paired_counter_access(loop_body, cmp_instruction['va'], check_jump['va'],
+                                                   index_registers)
     ax5 = axis_register_consistency(cmp_instruction, instructions_linear, instructions_backward,
                                     instructions_safe_path, instructions_loop_path, loop_varying,
                                     instructions_chained_path=instructions_chained_path,
                                     chained_check_registers=chained_check_registers,
-                                    loop_rising=loop_rising, index_registers=index_registers)
+                                    loop_rising=loop_rising, index_registers=index_registers,
+                                    paired_access=paired_access)
 
     # ja/jnbe accept the bound itself, so stride needs to know which
     jump_mnemonic = jump_instruction['mnem'] if jump_instruction else ''
