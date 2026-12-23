@@ -28,6 +28,7 @@ from typing import Optional
 import r2pipe
 
 from panic_locator import PanicLocator
+from element_follow import follow as follow_element_access
 
 
 DISASM_LOG_PATH = Path(__file__).resolve().parent / 'disasm_log.txt'
@@ -1905,13 +1906,27 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
 
     access_instruction = next((i for i in instructions_forward[1:] if i['va'] == access_va), None)
 
+    # a lea only computes an address: `lea rcx, [r15 + r15*2]; shl rcx, 4; cmp byte [rax + rcx], 0x1d`
+    # moves 48-byte elements, not 2-byte ones. follow the index from the check through that
+    # arithmetic to the instruction that touches memory, and take its element size and field offset.
+    element = None
+    if access_instruction is not None and access_instruction['mnem'] == 'lea':
+        element = follow_element_access(instructions_forward[1:], cmp_instruction['operands'], jump_mnemonic)
+        if element and not element.get('plain'):
+            scale, access_va = element['E'], element['access_va']
+            access_instruction = next(i for i in instructions_forward[1:] if i['va'] == access_va)
+        else:
+            element = None
+    followed = (f" (element of {scale} bytes: index followed to "
+                f"{access_instruction['mnem']} {access_instruction['operands']})") if element else ''
+
     # the bytes the access moves against the element size. a compiled array access
     # moves exactly one element (5,239 of the 5,250 scaled accesses with a size in
     # the rust 1.90 ground truth). more than one element overlaps the next one; a
     # load of less than one element at an offset that is a whole number of elements
     # reads part of an element that is not a struct field, which no real check does
     # (the 6 such accesses there are all stores of a pair's first half).
-    size_mismatch = _element_size_mismatch(access_instruction, scale)
+    size_mismatch = None if element else _element_size_mismatch(access_instruction, scale)
     if size_mismatch:
         return AxisResult('STRIDE_CONTAINED', False, size_mismatch)
 
@@ -1920,6 +1935,10 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                           'skipped - no bound available (cmp reg,reg without DR log)')
     if bound is None:
         # a register bound: only the runtime values can say
+        if element and element['form'] == 'derived':
+            return AxisResult('STRIDE_CONTAINED', None,
+                              f"skipped - no bound available (cmp reg,reg); runtime: pointer built from "
+                              f"the array start{followed}")
         runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
                                   scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
         if isinstance(runtime, AxisResult):
@@ -1931,7 +1950,10 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # is the base of [...] rsp or rbp? only the base counts - [rax + rcx] with
     # rcx loaded from the stack is not a stack access
     is_stack = False
-    if access_instruction:
+    if element:
+        base_register = element['array_base']
+        is_stack = base_register in ('rsp', 'rbp')
+    elif access_instruction:
         operands_lower = access_instruction['operands'].lower()
         # look for [rsp...] or [rbp...] patterns - the base must be rsp or rbp
         base_m = re.search(r'\[([a-z0-9]+)', operands_lower)
@@ -1947,18 +1969,21 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
 
     if not is_stack:
         valid_scales = {1, 2, 4, 8}
-        if scale not in valid_scales:
+        # a followed element is a struct: any size is valid
+        if scale not in valid_scales and not element:
             return AxisResult('STRIDE_CONTAINED', False,
                               f"scale={scale} not a valid element size")
         if total > 1 << 20:
             return AxisResult('STRIDE_CONTAINED', False,
                               f"scale={scale} * bound={bound} = {total} exceeds 1MB")
-        runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
-                                  scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
+        runtime = None
+        if not (element and element['form'] == 'derived'):
+            runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
+                                      scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
         if isinstance(runtime, AxisResult):
             return runtime
         return AxisResult('STRIDE_CONTAINED', True,
-                          f"scale={scale} * bound={bound} = {total} bytes (heap, scale sane)"
+                          f"scale={scale} * bound={bound} = {total} bytes (heap, scale sane)" + followed
                           + (f"; runtime: {runtime}" if runtime else ''))
 
     if frame_size is None:
@@ -1966,7 +1991,11 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                           f"skipped - scale={scale}*bound={bound}={total} but frame size unknown")
 
     base_offset = 0
-    if access_instruction:
+    if element:
+        # the array starts at the base register plus the lea's displacement; the field
+        # offset inside an element is what the access adds
+        base_offset = element['f']
+    elif access_instruction:
         access_operands = access_instruction['operands'].lower()
         if scale == 1:
             # the offset can be negative: rbp-based buffers sit below rbp, as in
@@ -2030,7 +2059,7 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # arrays after real checks of the rust 1.90 ground truth, both hold.
     rbp_array = re.fullmatch(r'\[rbp \+ ([a-z0-9]+)\*(\d+) - (0x[0-9a-f]+|\d+)\]',
                              (extract_bracket_operand(access_instruction['operands']) or '').lower()) \
-        if access_instruction and base_register == 'rbp' else None
+        if access_instruction and base_register == 'rbp' and not element else None
     if rbp_array:
         index_register = next(iter(extract_registers(rbp_array.group(1))), None)
         shift = _compared_index_shift(cmp_instruction, index_register, instructions_backward)
@@ -2049,10 +2078,10 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     if passed:
         return AxisResult('STRIDE_CONTAINED', True,
             f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-            f"max_reach={reach_high} <= {limit_description} @ {hex(access_va)}")
+            f"max_reach={reach_high} <= {limit_description} @ {hex(access_va)}" + followed)
     return AxisResult('STRIDE_CONTAINED', False,
         f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
-        f"max_reach={reach_high} EXCEEDS {limit_description} (crosses into saved regs/caller frame) @ {hex(access_va)}")
+        f"max_reach={reach_high} EXCEEDS {limit_description} (crosses into saved regs/caller frame) @ {hex(access_va)}" + followed)
 
 
 
