@@ -165,15 +165,26 @@ def resolve_chain(
     }
 
 
+def matches_at(data: bytes, offset: int, pattern: str) -> bool:
+    return pattern_to_regex(pattern).match(data, offset) is not None
+
+
 def verify_chain(
     data: bytes,
     functions: dict[str, PanicFunction],
     patterns: dict,
     chain_order: list[str],
+    alternatives: Optional[list[dict]] = None,
 ) -> tuple[bool, list[str]]:
-    # check that each present function actually calls the next one.
+    # check that each present function calls the next one.
     present = [name for name in chain_order if name in functions]
     errors  = []
+
+    # TODO: also check each function's bytes against its pattern, so that a
+    # panic_fmt replaced by a `ret` stub fails. not done yet: the patterns of the
+    # later functions (rust_begin_unwind) do not match the Rust 1.90 binaries, so
+    # every clean binary would fail. the locator verifies the whole chain with
+    # 1.90 signatures before the validator runs.
 
     for i in range(len(present) - 1):
         caller_name = present[i]
@@ -194,9 +205,27 @@ def verify_chain(
     return len(errors) == 0, errors
 
 
+def executable_only(data: bytes) -> bytes:
+    # the file with every byte outside the executable PT_LOAD segments zeroed, so
+    # that pattern searches only find code that can run: a copy of the handler's
+    # bytes planted in data must not be taken for the handler. file offsets stay
+    # the same.
+    if data[:6] != b'\x7fELF\x02\x01':
+        return data
+    phoff, = struct.unpack_from('<Q', data, 0x20)
+    phentsize, phnum = struct.unpack_from('<HH', data, 0x36)
+    masked = bytearray(len(data))
+    for i in range(phnum):
+        p_type, p_flags, p_offset, _, _, p_filesz, _, _ = struct.unpack_from(
+            '<IIQQQQQQ', data, phoff + i * phentsize)
+        if p_type == 1 and p_flags & 1:
+            masked[p_offset:p_offset + p_filesz] = data[p_offset:p_offset + p_filesz]
+    return bytes(masked)
+
+
 class PanicLocator:
     def __init__(self, binary_path: str, patterns_path: str):
-        self.data         = Path(binary_path).read_bytes()
+        self.data         = executable_only(Path(binary_path).read_bytes())
         self.all_patterns = json.loads(Path(patterns_path).read_text())
 
     def detect_opt_level(self, variant: str, chain_order: list) -> OptDetectionResult:
@@ -261,7 +290,8 @@ class PanicLocator:
             if not funcs:
                 continue
 
-            ok, errors = verify_chain(self.data, funcs, patterns, chain_order)
+            ok, errors = verify_chain(self.data, funcs, patterns, chain_order,
+                                      [self.all_patterns[variant][level] for level in opt_levels])
             chains.append(PanicChain(
                 opt_level=', '.join(opt_levels),
                 variant=variant,

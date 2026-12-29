@@ -268,6 +268,41 @@ static void dump_regs(dr_mcontext_t *mc) {
     }
 }
 
+// the values the instruction reads from memory, as mem0, mem1, ...: the length in
+// `cmp rax, qword [rsp + 0x20]` lives in a stack slot, never in a register. the
+// address is the one this firing computes from its registers, and the read is
+// the operand's own size (at most 8 bytes), zero-extended. caller holds log_lock.
+static void dump_memory_operands(void *drcontext, app_pc pc, dr_mcontext_t *mc) {
+    instr_t instr;
+    instr_init(drcontext, &instr);
+    if (decode(drcontext, pc, &instr) == NULL) {
+        instr_free(drcontext, &instr);
+        return;
+    }
+    int index = 0;
+    if (instr_get_opcode(&instr) != OP_lea) {   // lea computes an address, it reads nothing
+        for (int i = 0; i < instr_num_srcs(&instr); i++) {
+            opnd_t operand = instr_get_src(&instr, i);
+            if (!opnd_is_memory_reference(operand))
+                continue;
+            app_pc address = opnd_compute_address(operand, mc);
+            uint size = opnd_size_in_bytes(opnd_get_size(operand));
+            if (size == 0 || size > 8)
+                size = 8;
+            uint64 value = 0;
+            if (address != NULL && dr_safe_read(address, size, &value, NULL)) {
+                char buf[96];
+                int len = dr_snprintf(buf, sizeof(buf), "  mem%d = %llu (0x%llx)\n",
+                                      index, (unsigned long long)value,
+                                      (unsigned long long)value);
+                dr_write_file(hits_log, buf, (size_t)len);
+            }
+            index++;
+        }
+    }
+    instr_free(drcontext, &instr);
+}
+
 // open-addressed counter, one slot per address, so a hit block can say how many
 // times this address has fired so far.
 #define VISIT_SLOTS 8192
@@ -336,6 +371,7 @@ static void log_hit(uint64 addr) {
     dr_write_file(hits_log, line, strlen(line));
 
     dump_regs(&mc);
+    dump_memory_operands(drcontext, (app_pc)(uintptr_t)addr, &mc);
     char sep[] = "  ---\n";
     dr_write_file(hits_log, sep, strlen(sep));
 
