@@ -17,9 +17,11 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import struct
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1597,6 +1599,187 @@ def find_frame_setup_backward(data: bytes, file_offset: int, segment_offset: int
     return operands, address
 
 
+_EH_FRAME_CACHE: dict = {}
+
+
+def _eh_frame_size(binary_path: str, va: int) -> Optional[int]:
+    # the frame from the binary's unwind table (.eh_frame), which a stripped rust binary
+    # keeps for unwinding panics. at va, CFA = rsp + N: the return address is at CFA - 8
+    # and each saved register below it, so the locals run from rsp to
+    # N - 8 - 8 * saved registers. None where the CFA is not rsp-based (frame pointer,
+    # realigned stack) or no FDE covers va.
+    if binary_path not in _EH_FRAME_CACHE:
+        try:
+            out = subprocess.run(['readelf', '--debug-dump=frames-interp', binary_path],
+                                 capture_output=True, text=True, timeout=120).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ''
+        fdes = []
+        for block in out.split('\n\n'):
+            match = re.search(r'FDE cie=\w+ pc=([0-9a-f]+)\.\.([0-9a-f]+)', block)
+            lines = block.splitlines()
+            header = next((line for line in lines if line.strip().startswith('LOC')), None)
+            if not match or header is None:
+                continue
+            columns = header.split()
+            rows = []
+            for line in lines:
+                parts = line.split()
+                if len(parts) == len(columns) and re.fullmatch(r'[0-9a-f]{8,16}', parts[0]):
+                    rows.append((int(parts[0], 16), dict(zip(columns, parts))))
+            fdes.append((int(match.group(1), 16), int(match.group(2), 16), rows))
+        fdes.sort(key=lambda fde: fde[0])
+        _EH_FRAME_CACHE[binary_path] = (fdes, [fde[0] for fde in fdes])
+    fdes, starts = _EH_FRAME_CACHE[binary_path]
+    index = bisect.bisect_right(starts, va) - 1
+    if index < 0 or not (fdes[index][0] <= va < fdes[index][1]):
+        return None
+    rows = [row for pc, row in fdes[index][2] if pc <= va]
+    if not rows:
+        return None
+    match = re.fullmatch(r'rsp\+(\d+)', rows[-1].get('CFA', ''))
+    if not match:
+        return None
+    saved = sum(1 for column, rule in rows[-1].items()
+                if column not in ('LOC', 'CFA', 'ra') and re.fullmatch(r'c-\d+', rule))
+    size = int(match.group(1)) - 8 - 8 * saved
+    return size if size > 0 else None
+
+
+_EXTENT_CACHE: dict = {}
+_OPERAND_WIDTH = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32, 'zmmword': 64}
+
+
+def _memory_terms(operand_string: str) -> Optional[tuple]:
+    # capstone memory operand -> (width, base, index, displacement); width 0 if unsized
+    match = re.search(r'(?:(\w+) ptr )?\[([^\]]+)\]', operand_string)
+    if not match:
+        return None
+    width = _OPERAND_WIDTH.get(match.group(1), 0) if match.group(1) else 0
+    base = index = None
+    displacement = 0
+    for term in re.findall(r'[+-]?[^+-]+', match.group(2).replace(' ', '')):
+        sign = -1 if term.startswith('-') else 1
+        term = term.lstrip('+-')
+        if '*' in term:
+            index = term.split('*')[0]
+        elif re.fullmatch(r'0x[0-9a-f]+|\d+', term):
+            displacement += sign * int(term, 0)
+        elif base is None:
+            base = term
+        else:
+            index = term
+    return width, base, index, displacement
+
+
+def _array_extent(binary_path: str, access_va: int, base_register: str, base_offset: int):
+    # the size of the stack object the array lives in, where the function fills or copies
+    # it as one block: memset/memcpy/memmove(dest = lea [base + off], size = constant), or
+    # rep stos with a constant count. rust zero-initialises [0; N] and copies arrays this
+    # way. returns (start, size, how) for the largest such block that contains base_offset,
+    # or None. stripped binary only: the function from .eh_frame, the libc names from the
+    # dynamic relocations of the GOT.
+    import capstone
+    if binary_path not in _EXTENT_CACHE:
+        data = Path(binary_path).read_bytes()
+        try:
+            relocations = subprocess.run(['readelf', '-rW', binary_path], capture_output=True,
+                                         text=True, timeout=120).stdout
+        except (OSError, subprocess.SubprocessError):
+            relocations = ''
+        got = {}
+        for line in relocations.splitlines():
+            match = re.match(r'\s*([0-9a-f]+)\s+[0-9a-f]+\s+R_X86_64_(?:GLOB_DAT|JUMP_SLOT)\s+[0-9a-f]+\s+(\w+)', line)
+            if match:
+                got[int(match.group(1), 16)] = match.group(2)
+        _eh_frame_size(binary_path, 0)                 # fills _EH_FRAME_CACHE
+        _EXTENT_CACHE[binary_path] = (data, build_elf_segments(data), got)
+    data, segments, got = _EXTENT_CACHE[binary_path]
+    fdes, starts = _EH_FRAME_CACHE.get(binary_path, ([], []))
+    position = bisect.bisect_right(starts, access_va) - 1
+    if position < 0 or not (fdes[position][0] <= access_va < fdes[position][1]):
+        return None
+    low, high = fdes[position][0], fdes[position][1]
+    offset = va_to_file(segments, low)
+    if offset is None:
+        return None
+    disassembler = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+
+    def callee(instruction):
+        operands = instruction.op_str
+        match = re.fullmatch(r'qword ptr \[rip \+ (0x[0-9a-f]+)\]', operands)
+        if match:
+            return got.get(instruction.address + instruction.size + int(match.group(1), 16))
+        if re.fullmatch(r'0x[0-9a-f]+', operands):
+            target_offset = va_to_file(segments, int(operands, 16))
+            if target_offset is None:
+                return None
+            for stub in disassembler.disasm(data[target_offset:target_offset + 16], int(operands, 16)):
+                match = re.fullmatch(r'qword ptr \[rip \+ (0x[0-9a-f]+)\]', stub.op_str)
+                if stub.mnemonic == 'jmp' and match:
+                    return got.get(stub.address + stub.size + int(match.group(1), 16))
+                break
+        return None
+
+    def stack_lea(instruction):
+        if instruction is None or instruction.mnemonic != 'lea':
+            return None
+        terms = _memory_terms(instruction.op_str)
+        if terms and terms[1] == base_register and not terms[2]:
+            return terms[3]
+        return None
+
+    def constant(instruction, names):
+        if instruction is None or instruction.mnemonic != 'mov':
+            return None
+        match = re.fullmatch(rf'(?:{names}), (0x[0-9a-f]+|\d+)', instruction.op_str)
+        return int(match.group(1), 0) if match else None
+
+    blocks = []
+    last = {}       # argument register -> its last writer since the previous call
+    for instruction in disassembler.disasm(data[offset:offset + (high - low)], low):
+        mnemonic = instruction.mnemonic
+        if mnemonic == 'call':
+            name = callee(instruction)
+            if name in ('memset', 'memcpy', 'memmove', 'bzero'):
+                size = constant(last.get('rsi' if name == 'bzero' else 'rdx'),
+                                'rsi|esi' if name == 'bzero' else 'rdx|edx')
+                for register in (('rdi', 'rsi') if name in ('memcpy', 'memmove') else ('rdi',)):
+                    start = stack_lea(last.get(register))
+                    if start is not None and size:
+                        blocks.append((start, size, name))
+            last.clear()
+            continue
+        if mnemonic.startswith('rep stos'):
+            unit = {'q': 8, 'd': 4, 'w': 2, 'b': 1}.get(mnemonic[-1], 1)
+            start = stack_lea(last.get('rdi'))
+            count = constant(last.get('rcx'), 'rcx|ecx')
+            if start is not None and count:
+                blocks.append((start, count * unit, mnemonic))
+        destination = instruction.op_str.split(',')[0].strip()
+        for register, aliases in (('rdi', ('rdi', 'edi')), ('rsi', ('rsi', 'esi')),
+                                  ('rdx', ('rdx', 'edx')), ('rcx', ('rcx', 'ecx'))):
+            if destination in aliases:
+                last[register] = instruction
+    containing = [block for block in blocks if block[0] <= base_offset < block[0] + block[1]]
+    return max(containing, key=lambda block: block[1]) if containing else None
+
+
+def _access_width(binary_path: str, access_va: int) -> Optional[int]:
+    # bytes the access instruction reads or writes; None for lea or unsized operands
+    import capstone
+    data = _EXTENT_CACHE[binary_path][0] if binary_path in _EXTENT_CACHE else Path(binary_path).read_bytes()
+    offset = va_to_file(build_elf_segments(data), access_va)
+    if offset is None:
+        return None
+    for instruction in capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64).disasm(data[offset:offset + 16], access_va):
+        if instruction.mnemonic == 'lea':
+            return None
+        terms = _memory_terms(instruction.op_str)
+        return terms[0] if terms and terms[0] else None
+    return None
+
+
 def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
                            segments: list) -> dict[int, Optional[int]]:
     import capstone
@@ -1663,6 +1846,11 @@ def precompute_frame_sizes(binary_path: str, file_offsets: list[int],
                     print(f"    epilogue: could not parse {add_found}")
             else:
                 print(f"    epilogue: no add rsp found before ret")
+        if frame_size is None:
+            # only where the search finds no frame: every frame it finds stays as it was
+            frame_size = _eh_frame_size(binary_path, segment_va + file_offset - segment_offset)
+            if frame_size is not None:
+                print(f"    frame from .eh_frame: {frame_size}")
         result[file_offset] = frame_size
     return result
 
@@ -2032,9 +2220,99 @@ def _stride_runtime(cmp_instruction: dict, cmp_va: int, access_instruction: Opti
         + f" @ {hex(access_instruction['va'])}{hits}")
 
 
+def _reloaded_index(register: str, compared: set, before: list[dict], between: list[dict]) -> bool:
+    # o0 keeps the checked value in a stack slot and reloads it into another register for
+    # the access: `mov [rsp + 0x110], rax; ...; cmp rax, 0x23; jb .ok; ...; ok: mov rdx,
+    # [rsp + 0x110]; mov dl, [rsp + rdx + 0x24d]`. true when the last write of `register`
+    # before the access is a load from a slot that holds the compared value at the cmp:
+    # stored from, or loaded into, a compared register that does not change up to the cmp,
+    # with nothing stored to the slot from then until the reload.
+    reload = None
+    for position, instruction in enumerate(between):
+        if register in _sibling_destinations(instruction):
+            reload = position
+    if reload is None:
+        return False
+    load = between[reload]
+    parts = [part.strip() for part in load['operands'].split(',')]
+    if load['mnem'] != 'mov' or len(parts) != 2 or extract_registers(parts[0]) != {register} \
+            or parts[0].lower() != register:
+        return False
+    slot = _stack_slot(extract_bracket_operand(parts[1]))
+    if slot is None:
+        return False
+    on_rsp = 'rsp' in slot
+
+    def stores_to_slot(instruction):
+        destination = instruction['operands'].split(',', 1)[0]
+        return '[' in destination and _stack_slot(extract_bracket_operand(destination)) == slot
+    for instruction in between[:reload]:
+        if stores_to_slot(instruction) or (on_rsp and instruction['mnem'] in _RSP_MOVERS):
+            return False
+    written = set()
+    for instruction in reversed(before[-48:]):
+        if on_rsp and instruction['mnem'] in _RSP_MOVERS:
+            return False
+        parts = [part.strip() for part in instruction['operands'].split(',')]
+        if stores_to_slot(instruction):
+            source = extract_registers(parts[1]) if len(parts) == 2 and '[' not in parts[1] else set()
+            return instruction['mnem'] == 'mov' and len(source) == 1 and bool(source & compared) \
+                and not source & written
+        if instruction['mnem'] == 'mov' and len(parts) == 2 and '[' in parts[1] \
+                and _stack_slot(extract_bracket_operand(parts[1])) == slot:
+            destination = _sibling_destinations(instruction)
+            if destination & compared and not destination & written:
+                return True
+        written |= _sibling_destinations(instruction)
+    return False
+
+
+def _access_behind_lea(lea: dict, path: list[dict], compared: set) -> Optional[tuple]:
+    # a lea is not an access: `lea rcx, [rcx + rcx*2]; mov r14, [rax + rcx*8 + 8]` moves
+    # 24-byte elements through rax, and `lea r15, [rdx + r12]; movzx r8d, [rdi + r12]`
+    # reads through rdi. the first memory access within four instructions after the lea
+    # whose index is the compared register, or the lea's result when the lea only scales
+    # the compared register ([x + x*k] or [x*k]), with neither written in between.
+    # returns (access, element size), or None.
+    content = (extract_bracket_operand(lea['operands'].lower()) or '').strip('[]').replace(' ', '')
+    destination = next(iter(_sibling_destinations(lea)), None)
+    multiplier = None
+    m = re.fullmatch(r'([a-z0-9]+)\+([a-z0-9]+)\*(\d+)', content) or re.fullmatch(r'([a-z0-9]+)\*(\d+)(?:\+0x0)?', content)
+    if m and len(m.groups()) == 3 and extract_registers(m.group(1)) == extract_registers(m.group(2)) \
+            and extract_registers(m.group(1)) & compared:
+        multiplier = int(m.group(3)) + 1
+    elif m and len(m.groups()) == 2 and extract_registers(m.group(1)) & compared:
+        multiplier = int(m.group(2))
+    if lea['va'] not in [instruction['va'] for instruction in path]:
+        return None
+    start = [instruction['va'] for instruction in path].index(lea['va'])
+    indices = {(register, 1) for register in compared}
+    if multiplier and destination:
+        indices = {(destination, multiplier)} | {(r, 1) for r in compared if r != destination}
+    elif destination in compared:
+        indices = set()             # the lea overwrote the index
+    for instruction in path[start + 1:start + 5]:
+        if instruction['mnem'] in ('call', 'ret', 'jmp') or instruction['mnem'] in COND_JUMPS:
+            return None
+        memory = extract_bracket_operand(instruction['operands'].lower())
+        if memory and instruction['mnem'] != 'lea':
+            terms = [t.strip() for t in re.split(r'[+-]', memory.strip('[] ')) if extract_registers(t)]
+            if len(terms) == 2 and '*' not in terms[0]:
+                for register, factor in indices:
+                    for term in terms[1:]:
+                        if extract_registers(term.split('*')[0]) == {register} \
+                                and extract_registers(terms[0]) != {register}:
+                            scale = int(term.split('*')[1]) if '*' in term else 1
+                            return instruction, factor * scale
+        indices = {(r, f) for r, f in indices if r not in _sibling_destinations(instruction)}
+        if not indices:
+            return None
+    return None
+
+
 def _runtime_with_consistency_access(runtime, consistency, access_instruction, compared, cmp_instruction,
                                      cmp_va, instructions_forward, jump_mnemonic, dr_trace, dr_registers,
-                                     alloc_table):
+                                     alloc_table, access_paths=None):
     # runtime only: when the access this axis picked points into no tracked block (it can
     # be the index update `lea r, [r12 + 1]`, whose "base" is the index), retry the runtime
     # check on the access Register Consistency found, if that one is a memory access with
@@ -2044,6 +2322,22 @@ def _runtime_with_consistency_access(runtime, consistency, access_instruction, c
     if dr_trace is None or consistency is None or consistency.access is None:
         return runtime
     other = consistency.access
+    # v24: a lea, from this axis or from Register Consistency, is followed to the access
+    # behind it (see _access_behind_lea)
+    for lea in (access_instruction, other):
+        if lea is None or lea['mnem'] != 'lea':
+            continue
+        for path in [instructions_forward] + [p for p in (access_paths or []) if p]:
+            behind = _access_behind_lea(lea, path, compared)
+            if behind is None:
+                continue
+            retry = _stride_runtime(cmp_instruction, cmp_va, behind[0], path, behind[1], jump_mnemonic,
+                                    dr_trace, dr_registers, alloc_table)
+            if isinstance(retry, AxisResult):
+                retry.detail += (f" (access behind 'lea {lea['operands']}', element of {behind[1]} bytes;"
+                                 f" this axis's own access: {runtime})")
+                return retry
+            break
     if other['mnem'] == 'lea' or (access_instruction is not None and other['va'] == access_instruction['va']):
         return runtime
     content = (extract_bracket_operand(other['operands'].lower()) or '').strip('[]')
@@ -2078,7 +2372,8 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                            saved_register_bytes=None,
                            sibling_disagreement=None,
                            consistency: Optional[AxisResult] = None,
-                           rbp_is_frame_pointer=None) -> AxisResult:
+                           rbp_is_frame_pointer=None,
+                           access_paths: Optional[list] = None) -> AxisResult:
     # axis 6: scale * bound fits within the allocation or stack frame.
     if cmp_instruction is None:
         return AxisResult('STRIDE_CONTAINED', None,
@@ -2118,24 +2413,43 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
     # the access must be on the straight-line path, with nothing writing the register in
     # between: `cmp rbp, ...; shl rbp, 4; add rbp, r13; mov rax, [rbp]` reuses the name
     # for the element address, not the index
-    on_path = None
-    if consistency is not None and consistency.access is not None:
-        between = []
-        for instruction in instructions_forward[1:]:
-            if instruction['va'] == consistency.access['va']:
-                on_path = between
+    on_path, access_path = None, instructions_forward
+
+    def writes_between(between):
+        return any(consistency.access_registers & _sibling_destinations(instruction)
+                   or instruction['mnem'] in ('call', 'xchg', 'cmpxchg', 'syscall')
+                   or (instruction['mnem'] in ('mul', 'div', 'idiv', 'cqo', 'cdq', 'cdqe', 'cwd')
+                       and consistency.access_registers & {'rax', 'rdx'})
+                   or (instruction['mnem'] == 'imul' and ',' not in instruction['operands']
+                       and consistency.access_registers & {'rax', 'rdx'})
+                   for instruction in between)
+    if scale is None and consistency is not None and consistency.access is not None \
+            and consistency.access['mnem'] != 'lea' and consistency.access_registers:
+        # the straight-line code first; v24: then, the other paths Register Consistency
+        # searched (the safe side at the jump target of `jb .safe; jmp .panic`, the safe side
+        # of a second check, the top of the loop). on each, the compared register reaches the
+        # access unchanged, or (v24) an o0 reload of it from its stack slot does
+        # (see _reloaded_index). the first path where it does is taken.
+        for path in [instructions_forward] + [p for p in (access_paths or []) if p]:
+            vas = [instruction['va'] for instruction in path]
+            if consistency.access['va'] not in vas[1:]:
+                continue
+            between = path[1:vas.index(consistency.access['va'])]
+            if consistency.access_registers <= compared and not writes_between(between):
+                on_path, access_path = between, path
                 break
-            between.append(instruction)
-    if scale is None and on_path is not None \
-            and consistency.access['mnem'] != 'lea' and consistency.access_registers \
-            and consistency.access_registers <= compared \
-            and not any(consistency.access_registers & _sibling_destinations(instruction)
-                        or instruction['mnem'] in ('call', 'xchg', 'cmpxchg', 'syscall')
-                        or (instruction['mnem'] in ('mul', 'div', 'idiv', 'cqo', 'cdq', 'cdqe', 'cwd')
-                            and consistency.access_registers & {'rax', 'rdx'})
-                        or (instruction['mnem'] == 'imul' and ',' not in instruction['operands']
-                            and consistency.access_registers & {'rax', 'rdx'})
-                        for instruction in on_path):
+            if path is instructions_forward:
+                continue                # v23 behaviour on the straight-line code: no reload
+            if len(consistency.access_registers) == 1 \
+                    and any(consistency.access_registers & _sibling_destinations(i) for i in between) \
+                    and _reloaded_index(next(iter(consistency.access_registers)), compared,
+                                        instructions_backward or [], between):
+                reload_at = max(position for position, instruction in enumerate(between)
+                                if consistency.access_registers & _sibling_destinations(instruction))
+                if not writes_between(between[reload_at + 1:]):
+                    on_path, access_path = between, path
+                    break
+    if on_path is not None:
         content = (extract_bracket_operand(consistency.access['operands'].lower()) or '').strip('[]')
         for register in consistency.access_registers:
             for alias in sorted((a for a, c in _REG_ALIASES.items() if c == register), key=len, reverse=True):
@@ -2192,11 +2506,12 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
             return AxisResult('STRIDE_CONTAINED', None,
                               f"skipped - no bound available (cmp reg,reg); runtime: pointer built from "
                               f"the array start{followed}")
-        runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
+        runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, access_path,
                                   scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
         runtime = _runtime_with_consistency_access(runtime, consistency, access_instruction, compared,
-                                                   cmp_instruction, cmp_va, instructions_forward,
-                                                   jump_mnemonic, dr_trace, dr_registers, alloc_table)
+                                                   cmp_instruction, cmp_va, access_path,
+                                                   jump_mnemonic, dr_trace, dr_registers, alloc_table,
+                                                   access_paths)
         if isinstance(runtime, AxisResult):
             return runtime
         return AxisResult('STRIDE_CONTAINED', None,
@@ -2243,11 +2558,12 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                               f"scale={scale} * bound={bound} = {total} exceeds 1MB")
         runtime = None
         if not (element and element['form'] == 'derived'):
-            runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, instructions_forward,
+            runtime = _stride_runtime(cmp_instruction, cmp_va, access_instruction, access_path,
                                       scale, jump_mnemonic, dr_trace, dr_registers, alloc_table)
             runtime = _runtime_with_consistency_access(runtime, consistency, access_instruction, compared,
-                                                       cmp_instruction, cmp_va, instructions_forward,
-                                                       jump_mnemonic, dr_trace, dr_registers, alloc_table)
+                                                       cmp_instruction, cmp_va, access_path,
+                                                       jump_mnemonic, dr_trace, dr_registers, alloc_table,
+                                                       access_paths)
         if isinstance(runtime, AxisResult):
             return runtime
         return AxisResult('STRIDE_CONTAINED', True,
@@ -2343,6 +2659,24 @@ def axis_stride_contained(cmp_instruction: Optional[dict], cmp_va: int,
                                  + (f", index = compared + {shift}" if shift else ''))
     reach_high = max(base_offset, end_offset)
     passed = reach_high <= limit
+    if passed and access_va is not None and _CURRENT_BINARY_PATH:
+        # within the frame, but the function may fill or copy the array's own object as
+        # one block. the last byte the access can touch is (bound-1)*scale + its width
+        # past the base (smallest reach, so a jbe-type bound only errs towards passing).
+        try:
+            block = _array_extent(_CURRENT_BINARY_PATH, access_va, base_register, base_offset)
+        except Exception as error:          # never let the extra rule break the axis
+            print(f"[DBG] STRIDE: array extent failed: {error}")
+            block = None
+        if block is not None:
+            width = _access_width(_CURRENT_BINARY_PATH, access_va) or scale
+            last_byte = reach_high - scale + width
+            start, size, how = block
+            if last_byte > start + size:
+                return AxisResult('STRIDE_CONTAINED', False,
+                    f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
+                    f"reach to {last_byte} EXCEEDS the {size}-byte object at {base_register}{start:+d} "
+                    f"({how} of the block) within {limit_description} @ {hex(access_va)}" + followed)
     if passed:
         return AxisResult('STRIDE_CONTAINED', True,
             f"base={base_offset} + scale={scale}*bound={bound}={total} = {end_offset}, "
@@ -2520,7 +2854,9 @@ def check_address(r2, file_offset: int, segments: list,
                                 saved_register_bytes=lambda: _saved_register_bytes(r2, cmp_va),
                                 sibling_disagreement=lambda: _sibling_disagreement(r2, cmp_va),
                                 consistency=ax5,
-                                rbp_is_frame_pointer=lambda va: _rbp_is_frame_pointer(r2, va))
+                                rbp_is_frame_pointer=lambda va: _rbp_is_frame_pointer(r2, va),
+                                access_paths=[instructions_safe_path, instructions_chained_path,
+                                              instructions_loop_path])
 
     axes = [ax0, ax1, ax2, ax3, ax4, ax5, ax6]
     verdict = compute_verdict(axes)
