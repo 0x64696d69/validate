@@ -1,32 +1,13 @@
 crate	opt	binary	cmp_va	branch_va	safe_va	form	shape	cmp	repeat	source	array	reached_by_tests
-async_task	o3	async_task-62499587bbcf6b0e	0x7c18f	0x7c192	0x7c198	reg-reg	direct	cmp    rdx,rsi	0	subset	heap_register	yes
 blocking	o0	blocking-5f06024e85795561	0x703ad	0x703b1	0x703b7	reg-imm	direct	cmp    rdi,0x9	0	subset	stack	no
 blocking	o2	blocking-35d67a012ef55cd1	0xc1078	0xc107f	0xc1085	reg-imm	direct	cmp    rdi,0x80	0	subset	stack	no
 blocking	o3	blocking-f7c9dff4d28a543f	0x83211	0x83218	0x8321e	reg-imm	direct	cmp    rdi,0x80	0	subset	stack	no
-futures_timer	o0	futures_timer-7a2f925b6bced6c6	0x46ed4	0x46ed7	0x46ef1	reg-reg	inverted	cmp    rax,rcx	0	subset	heap_register	yes
 futures_timer	o3	futures_timer-0585bbbedc1323e9	0x677a0	0x677a4	0x677aa	reg-imm	direct	cmp    rdi,0x9	0	subset	stack	no
 futures_timer	o3	futures_timer-0585bbbedc1323e9	0x72c0a	0x72c0e	0x72c14	reg-imm	direct	cmp    rdi,0x28	0	subset	stack	no
-headers	o0	headers-fd96f9ca33377fa2	0xc4419	0xc441c	0xc441e	reg-reg	direct	cmp    rax,rcx	0	subset	heap_register	yes
 headers	o1	headers-94f266fd1e3adeab	0xd87e9	0xd87ed	0xd87f3	reg-imm	direct	cmp    rax,0xe	0	subset	stack	no
 headers	o3	headers-9f5ae0f2402abfe4	0x7a4c6	0x7a4ca	0x7a4cc	reg-imm	direct	cmp    rax,0x28	0	subset	stack	no
-hostname	o3	codegen-c576948d9ec65e6b	0x1f58d55	0x1f58d5a	0x1f58d95	mem-reg	inverted	cmp    QWORD PTR [rsp+0x18],rax	0	subset	frame_unknown	no
-lru_slab	o0	lru_slab-89c6f578e30f2875	0x6087a	0x6087e	0x60884	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
-lru_slab	o1	lru_slab-e19ecfb0c51901fb	0xd0202	0xd0206	0xd020c	mem-reg	direct	cmp    rcx,QWORD PTR [rbp-0x38]	1	subset	heap	yes
-lru_slab	o1	lru_slab-e19ecfb0c51901fb	0x3d7ad	0x3d7b0	0x3d7b6	reg-reg	direct	cmp    rsi,r14	0	subset	heap_register	yes
-lru_slab	o1	lru_slab-e19ecfb0c51901fb	0x3d8a3	0x3d8a6	0x3d8ac	reg-reg	direct	cmp    rdx,rdi	0	subset	heap_register	yes
-lru_slab	o2	lru_slab-661503e3ddd9f0f1	0x3caa2	0x3caa7	0x3caad	mem-reg	direct	cmp    QWORD PTR [rsp+0x20],rdi	0	subset	heap	yes
-lru_slab	o2	lru_slab-661503e3ddd9f0f1	0x3d6c2	0x3d6c7	0x3d6cd	mem-reg	direct	cmp    QWORD PTR [rsp+0x20],rdi	0	subset	heap	yes
-lru_slab	o3	lru_slab-a6216e55fdf74191	0x749d3	0x749d8	0x749de	mem-reg	direct	cmp    QWORD PTR [rsp+0x18],rdi	0	subset	heap	yes
-lru_slab	o3	lru_slab-a6216e55fdf74191	0x74722	0x74727	0x7472d	mem-reg	direct	cmp    QWORD PTR [rsp+0x18],rdi	0	subset	heap	yes
 option_ext	o2	option_ext-087b4f25b035da31	0x6becd	0x6bed1	0x6bed7	reg-imm	direct	cmp    rdi,0x9	1	subset	stack	no
-owo_colors	o0	owo_colors-e340f3fdedb3d6bd	0x48a1b	0x48a1e	0x48a39	reg-reg	inverted	cmp    rax,rcx	0	subset	heap_register	yes
-pathdiff	o3	pathdiff-1b108071bc851968	0x7c5fa	0x7c5fe	0x7c604	reg-imm	direct	cmp    r14,0xf	0	subset	frame_unknown	no
 scoped_tls	o3	scoped_tls-7c8ad7db7669e5c3	0x67320	0x67324	0x6732a	reg-imm	direct	cmp    rdi,0x9	1	subset	stack	no
-simdutf8	o0	simdutf8-83a46d19f76c7d3e	0x4d4be	0x4d4c1	0x4d4c7	reg-reg	direct	cmp    rdx,rbx	0	subset	heap_register	yes
-terminal_size	o0	terminal_size-e2a03eb5cc8304db	0x8502b	0x8502e	0x85034	reg-reg	direct	cmp    rdx,rsi	0	subset	heap_register	yes
-terminal_size	o1	terminal_size-8b2a10bdbe0d807b	0x526fa	0x526fe	0x52704	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
-utf16_iter	o0	utf16_iter-f4e9d22bd3b2f772	0x3b685	0x3b688	0x3b68a	reg-reg	direct	cmp    rax,rcx	0	subset	heap_register	yes
-utf16_iter	o2	utf16_iter-fdf1780bb85e9963	0x5086a	0x5086e	0x50874	mem-reg	direct	cmp    rdx,QWORD PTR [rbp-0x58]	1	subset	heap	yes
 brotli	o3	brotli-3e288becaef6fc75	0x2b3a25	0x2b3a2b	0x2b3aa1	reg-imm	inverted	cmp    rax,0x81	0	corpus	stack	
 brotli	o0	brotli-890020f4b982c1c5	0x48562f	0x485635	0x485653	reg-imm	inverted	cmp    rax,0x100	0	corpus	stack	
 brotli	o3	brotli-3e288becaef6fc75	0x27040e	0x270414	0x27041a	reg-imm	direct	cmp    edi,0x80	0	corpus	stack	
@@ -199,4 +180,3 @@ brotli	o3	brotli-3e288becaef6fc75	0x270aa4	0x270aab	0x270ab1	reg-imm	direct	cmp 
 brotli	o3	brotli-3e288becaef6fc75	0x275128	0x27512f	0x275135	reg-imm	direct	cmp    rdi,0x220	0	corpus	stack	yes
 brotli	o3	brotli-3e288becaef6fc75	0x31f43b	0x31f43f	0x31f445	reg-imm	direct	cmp    rcx,0x11	0	corpus	stack	yes
 brotli	o3	brotli-3e288becaef6fc75	0x31f450	0x31f454	0x31f45a	reg-imm	direct	cmp    rax,0x5	0	corpus	stack	yes
-brotli	o3	brotli-3e288becaef6fc75	0x31f7f4	0x31f7f7	0x31f7fd	reg-reg	direct	cmp    r8,rsi	0	corpus	stack	yes
