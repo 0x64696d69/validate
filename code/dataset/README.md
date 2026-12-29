@@ -23,8 +23,8 @@ build, link it into that layout rather than editing the scripts. For example, th
 corpus copies of the subset crates in `validating_rust_binaries`:
 
 ```bash
-REPO=~/validating_rust_binaries/code
-BASE=~/tables_190
+REPO=/path/to/validating_rust_binaries/code
+BASE=/path/to/tables
 mkdir -p $BASE/unstripped_binaries/delft $BASE/ground_truth_results/delft
 for c in async_task blocking futures_timer headers hostname lru_slab once_cell_polyfill \
          option_ext owo_colors pathdiff scoped_tls simdutf8 terminal_size utf16_iter write16; do

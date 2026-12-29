@@ -19,9 +19,9 @@ Needs Docker and nothing else. The first run builds the image (~15 minutes).
 git clone https://github.com/0x64696d69/validate && cd validate
 
 ./run_eval.sh \
-    --binaries ~/subset_1.90/unstripped \
-    --checks   ~/validating_rust_binaries/code/results/subset_tampered.csv \
-    --out      ~/validate_out \
+    --binaries /path/to/binaries \
+    --checks   /path/to/subset_tampered.csv \
+    --out      /path/to/out \
     --strip
 ```
 
@@ -38,7 +38,7 @@ What it does, per check: run the binary once under DynamoRIO to capture register
 check, analyse the unmodified binary, generate every applicable tampered copy with
 `patcher.py`, and analyse each copy.
 
-The result is `~/validate_out/validate_results.csv`, one row per (check, variant):
+The result is `/path/to/out/validate_results.csv`, one row per (check, variant):
 
 | column | meaning |
 |---|---|
@@ -48,7 +48,7 @@ The result is `~/validate_out/validate_results.csv`, one row per (check, variant
 | `failing_axes` | the axes that failed |
 | `locator_recovered`, `detected_end_to_end` | with a CSV as `--checks`: the locator's `recovered` for the same copy, and whether locator and validator together caught it |
 
-A per-variant summary is printed at the end. Also in `~/validate_out`: `tables/` (the input
+A per-variant summary is printed at the end. Also in the output folder: `tables/` (the input
 tables made from the CSV, with `skipped.tsv` for checks that could not be converted),
 `results/` (one JSON per check and variant, and `failed_checks.tsv` if any), `logs/` (one log
 per crate).
